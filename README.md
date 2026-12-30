@@ -1,47 +1,107 @@
+<div align="center">
+
 # omp-federation
 
-See and message Oh My Pi sessions on your other machines. Agents use the existing `read agent://peers?all` and `write agent://<number>` tools. Each host keeps its own omp sessions, models, tools and terminal. No new listener, relay, account or Tailscale dependency.
+**Let your [Oh My Pi](https://omp.sh/) sessions talk to each other across machines.**
 
-**Community beta, not an official omp component.** The plugin uses an internal daemon protocol. Check [compatibility](docs/compatibility.md) before upgrading. Install only code you trust: an omp extension runs with your account's permissions.
+[![Release](https://img.shields.io/github/v/release/zohaib-a-ahmed/omp-federation?include_prereleases&style=flat-square&label=release&color=6366f1)](https://github.com/zohaib-a-ahmed/omp-federation/releases)
+[![Tested with omp 19.8.14](https://img.shields.io/badge/tested%20with-omp%2019.8.14-2563eb?style=flat-square)](docs/compatibility.md)
+[![Node.js 22.18 or newer](https://img.shields.io/badge/node-%E2%89%A522.18-15803d?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
+[![MIT license](https://img.shields.io/badge/license-MIT-0f766e?style=flat-square)](LICENSE)
 
-## Connect two machines
+[Quick start](#quick-start) · [Configuration](docs/config.md) · [Security](SECURITY.md) · [Troubleshooting](docs/troubleshooting.md) · [Changelog](CHANGELOG.md)
 
-Use a laptop that can already SSH into a desktop. You need omp, Node.js 22.18+ and a working noninteractive OpenSSH login. Both machines need the plugin. Use the same reviewed release on both.
+<img src="assets/federation.svg" width="100%" alt="Example: a laptop session asks the desktop which port the API uses. The desktop replies over SSH: port 8080." />
 
-1. On each machine, verify the release archive against a checksum from a trusted channel. Extract into a new permanent directory and link the package from there:
+</div>
 
-   ```sh
-   tar -xzf omp-federation-0.1.0-beta.2.tgz
-   omp plugin link ./package
-   omp plugin list
-   ```
+Working on the frontend on your laptop while another agent runs the API on your desktop? Ask your laptop agent to check with the desktop directly. Each session keeps its own terminal, tools, models and files.
 
-   For a source checkout pinned to a reviewed commit, run `omp plugin link .` at its root instead. Linking does not copy files: do not move the directory or track an unreviewed branch. Restart omp. Installation alone makes no connections.
+- **Native peers.** Remote sessions appear by machine in `agent://peers?all`. Agents message them with the same `write agent://<number>` tool they use locally.
+- **Direct over SSH.** Use your existing SSH aliases over a LAN, Tailscale or any network you already trust. No central server, extra listening port or new account.
+- **Your rules on each machine.** Decide who can start conversations, who can only reply and whether to share titles, folders or activity. All three details are hidden by default.
 
-2. From the laptop, check `ssh -o BatchMode=yes desktop node --version`. Replace `desktop` with your existing SSH alias. Verify the desktop's host key independently before accepting it.
+## Quick start
 
-3. On the **desktop**, open `/federation` → **Add machine**. Name this machine `desktop` and the other `laptop`. Choose **They connect to me** and **Start messages**. Review what the laptop will see and choose **Save**.
+### 1. Install on both machines
 
-4. On the **laptop**, open `/federation` → **Add machine**. Use `laptop` here and `desktop` for the peer. Choose **I connect to them**, supply the SSH alias and choose **Start messages**. Save and review the connection check. To allow the desktop to answer but not start conversations, choose **Only answer** here instead.
+You need [Oh My Pi](https://omp.sh/), Node.js 22.18+ and a working OpenSSH login. Run this on **each** machine, then restart omp:
 
-5. Leave an omp session open on each machine. Ask the laptop agent to read `agent://peers?all`, pick the desktop entry and request a reply. A message can wake an agent, spend credits and trigger tools. If you need to distinguish sessions by title, enable **They see → Titles** on the machine that owns those sessions.
+```sh
+omp plugin install github:zohaib-a-ahmed/omp-federation#v0.1.0-beta.2
+```
+
+This community beta uses an internal omp protocol. It was tested with **omp 19.8.14 on Windows and Linux**. Check [compatibility](docs/compatibility.md) before upgrading. Installation alone makes no connections.
+
+<details>
+<summary>Install from a release archive or a pinned checkout instead</summary>
+
+Download the [release archive and SHA256SUMS](https://github.com/zohaib-a-ahmed/omp-federation/releases/tag/v0.1.0-beta.2). Verify the checksum, then extract into a permanent directory:
+
+```sh
+tar -xzf omp-federation-0.1.0-beta.2.tgz
+omp plugin link ./package
+omp plugin list
+```
+
+For a checkout pinned to a reviewed commit, run `omp plugin link .` at its root instead. Linking does not copy files. Keep the directory in place and restart omp.
+
+</details>
+
+### 2. Pair a laptop and desktop
+
+In this example the **laptop opens SSH to the desktop**. Verify the desktop's SSH host key independently, then check that Node is available without an interactive prompt. Replace `desktop` with your SSH alias:
+
+```sh
+ssh -o BatchMode=yes desktop node --version
+```
+
+Open `/federation` → **Add machine** on the desktop first, then on the laptop. Review each pairing and choose **Save**.
+
+| Setting | Desktop · receiver | Laptop · dialler |
+| --- | --- | --- |
+| This machine's name | `desktop` | `laptop` |
+| Other machine's name | `laptop` | `desktop` |
+| Connection | They connect to me | I connect to them |
+| SSH destination | Not needed | Your SSH alias |
+| They may | Start messages | Only answer |
+
+The laptop can now ask the desktop a question. The desktop can reply to the asking agent but cannot start a conversation. To let either side initiate, choose **Start messages** on both.
+
+> [!IMPORTANT]
+> Pair only machines you control. A message can wake an agent, spend model credits and trigger its normal tools. The peer list spans projects sharing the same daemon. A normal SSH shell grants more access than the plugin's policies. [Read the trust model](SECURITY.md).
+
+### 3. Try a message
+
+Leave an omp session open on each machine. Ask the laptop agent:
+
+> Read `agent://peers?all`. Ask the desktop session to reply with “connected” and tell me when it answers.
+
+If several desktop sessions look alike, turn on **They see → Titles** on the desktop. Use the address in the **local** peer list; numbers can differ between machines.
 
 ## Manage connections
 
-`/federation` shows a snapshot. Use **Refresh** to read it again without opening new connections. Open a machine to edit it, run **Check**, or **Remove** it. **Reconnect** restarts outgoing links; it can interrupt messages in flight. Esc backs out without saving the current draft.
+Open **`/federation`** in a terminal or interactive RPC client. Press <kbd>Enter</kbd> to open a row or <kbd>Esc</kbd> to leave a draft without saving.
 
-To pause one machine, set **They may → Nothing — paused** and save. Choose its policy again to resume. **Turn off** and **Turn on** affect all projects sharing this daemon. The only direct shortcut is `/federation off`.
+| To… | Choose… |
+| --- | --- |
+| Update the snapshot without connecting | **Refresh** |
+| Test one link | The machine → **Check** |
+| Retry now instead of waiting | **Reconnect** on the dialler. This restarts all outgoing links. |
+| Pause one peer | **They may → Nothing — paused**, then **Save**. Choose a policy again to resume. |
+| Stop sharing immediately | Run `/federation off`. Incoming links close within five seconds. |
 
-Use the same dashboard in an interactive RPC client. For unattended setup, provision the [version 1 file](docs/config.md). Upgrading from beta 1 needs no configuration migration.
+The bridge exchanges peer listings, messages and delivery receipts. It does not expose transcripts, open remote files, launch a shell for agents or forward messages through a third machine. With optional details off, peers still see machine names, session numbers and how many sessions are visible.
 
-## What crosses the connection
+[Two-machine example](examples/pair) · [Three-machine example](examples/team) · [Headless configuration](docs/config.md) · [Connection troubleshooting](docs/troubleshooting.md)
 
-The plugin exchanges a limited list of sessions, messages and delivery receipts. A number is local to the viewer: use the address in **your** current peer list. A remote peer is not a file. You cannot open its transcript, read its subagents' output, start a remote terminal or forward a message through a third machine using this plugin.
+<details>
+<summary>Update or uninstall</summary>
 
-The daemon room is shared by local sessions across projects. This is not a project sandbox. Even with optional metadata off, the peer can infer the machine name, numeric session addresses and number of visible sessions. A normal SSH shell is more powerful than plugin permissions. Read the [trust model](SECURITY.md) before connecting a build server.
+Switch federation off before updating, uninstalling or changing who owns an SSH alias or key. Disabling the plugin in omp alone does not stop an incoming SSH receiver.
 
-## Stop, update or remove
+**Update:** Install the same reviewed version on both machines and restart omp. In `/federation`, choose **Turn on** on the receiver first, then on the dialler. Use **Reconnect** and **Check** if needed. Beta 1 settings need no migration.
 
-- Run `/federation off` before changing who owns a peer alias or key. Disabling the plugin in omp does not by itself stop an incoming SSH receiver.
-- To update, switch off, install the new reviewed package on both ends and restart omp. In `/federation`, choose **Turn on** on the receiver first, then on the dialler. Use **Reconnect** and **Check** on the dialler if needed. See [troubleshooting](docs/troubleshooting.md).
-- To remove, switch off, run `omp plugin uninstall omp-federation` on both machines and restart omp. If you no longer need the settings, remove `~/.omp/agent/federation.json` and its `federation.state` directory. The plugin does not edit SSH configuration.
+**Uninstall:** Run `omp plugin uninstall omp-federation` on each machine and restart omp. If you no longer need the settings, remove `~/.omp/agent/federation.json` and its `federation.state` directory. The plugin does not edit your SSH configuration.
+
+</details>
