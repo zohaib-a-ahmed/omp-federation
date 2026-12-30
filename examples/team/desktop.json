@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "enabled": true,
+  "self": "desktop",
+  "peers": {
+    "laptop": { "slot": 1, "connect": false, "policy": "trusted", "share": ["title", "status"] },
+    "worker": {
+      "slot": 2, "connect": true, "ssh": "build-host", "policy": "reply-only",
+      "replies": { "hours": 24, "perRequest": 10, "perHour": 60 }
+    }
+  }
+}

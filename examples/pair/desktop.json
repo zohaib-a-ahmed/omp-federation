@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "enabled": true,
+  "self": "desktop",
+  "peers": {
+    "laptop": { "slot": 1, "connect": false, "policy": "trusted" }
+  }
+}

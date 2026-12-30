@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "enabled": true,
+  "self": "worker",
+  "peers": {
+    "desktop": { "slot": 1, "connect": false, "policy": "trusted", "share": ["title", "status"] },
+    "laptop": { "slot": 2, "connect": false, "policy": "trusted", "share": ["title", "status"] }
+  }
+}
