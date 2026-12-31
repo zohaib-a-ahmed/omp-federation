@@ -1,6 +1,6 @@
 # Configuration
 
-`~/.omp/agent/federation.json` is a per-user file, not a workspace setting. The plugin is inert without a valid, enabled file. The `/federation` dashboard manages it for you. On a headless host you can instead provision the matching example below. Review every SSH destination, permission and shared field before enabling it. After a manual change, use **Reconnect** on the dialler to reconnect immediately.
+`~/.omp/agent/federation.json` is a per-user file, not a workspace setting. The plugin is inert without a valid, enabled file. The `/federation` dashboard manages it for you. On a headless host you can instead provision the matching example below. Review every SSH destination, permission and shared field before enabling it. Running helpers reread the file within five seconds. In beta.3 only the links whose settings changed reconnect; changing `self`, `enabled` or `daemonDir`, or making the file invalid, still closes all of them. To retry a waiting link without editing, use **Reconnect** on the dialler.
 
 **I connect to them** sets `connect: true`. **They connect to me** sets it to `false`. **Start messages**, **Only answer** and **Nothing — paused** correspond to `trusted`, `reply-only` and `disabled`. Optional sharing starts off. Entering a nonstandard daemon directory requires care: a project can influence the running session's path. Approve only a directory you recognize.
 
@@ -25,14 +25,20 @@
 | `node` | Optional remote Node executable, default `node`. Use an absolute path if noninteractive SSH has a different PATH. |
 | `helper` | Optional remote path to `bin/far.mjs`, relative to the SSH login directory or absolute. Use forward slashes, no shell expansion, quoting or spaces. |
 | `policy` | Required. `trusted` lets that peer initiate messages here. `reply-only` limits it to replies to local requests. `disabled` prevents a link. With both sides reply-only nobody can begin. |
-| `share` | Optional subset of `["title", "cwd", "status"]`. Defaults to `[]`. `status` includes last activity and detailed successful delivery outcomes. |
+| `share` | Optional subset of `["title", "cwd", "status", "topology"]`. Defaults to `[]`. `status` includes last activity and detailed successful delivery outcomes. `topology` requires a trusted peer and beta.3 or newer. |
 | `replies` | Optional reply-only limits, below. |
 
 Unknown fields, invalid types and repeated slots invalidate the configuration. Keep every JSON key unique: if a key occurs twice, only the last value is read. Names, permissions and paths are not negotiated from a remote configuration.
 
+## Network links
+
+**Network links** adds `"topology"` to that peer's `share` array. Both ends must use a supporting build, have `policy: "trusted"` for each other and explicitly opt in. Only use existing trusted pairings: **Start messages** also lets the other machine wake any local session. Switching to **Only answer** or pausing clears this opt-in in the editor. In a file, remove `"topology"` when changing away from `trusted`.
+
+The two machines exchange reports of their other direct links over the existing connection, even when the graph is closed. The report includes configured machine names, direction and state, not SSH aliases, credentials, paths, session counts or messages. Received links are never sent on. Changing the view does not change these permissions. Older builds reject the new `share` value: disable it before [rolling back](upgrading.md#roll-back).
+
 ## Reply windows
 
-The dashboard revokes open reply windows when you change a machine's name, SSH destination, direction or policy. Changing shared details does not revoke them. Hourly counts persist for retained machines. Removing a machine clears its state. Running helpers reread the file within five seconds. A manual edit revokes permissions only once a helper sees it: if pausing by hand, wait for the link to close before resuming.
+The dashboard revokes open reply windows when you change a machine's name, SSH destination, direction or policy. Changing shared details does not revoke them. Hourly counts persist for retained machines. Removing a machine clears its state. A manual edit revokes permissions only once a helper sees it: if pausing by hand, wait for the link to close before resuming.
 
 A question opens a window from the addressed session back to the **exact agent** that asked. A helper in the answering session may reply. A different session may not. A new message to the same session renews the allowance, including automatic replies from helpers. A final answer has one slot reserved: progress cannot consume it.
 

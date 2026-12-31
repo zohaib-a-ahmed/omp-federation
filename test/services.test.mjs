@@ -4,12 +4,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { dirname, join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { commitConfig } from "../src/changes.mjs";
 import { stateDir } from "../src/config.mjs";
 import { startFar } from "../src/far.mjs";
 import { standIn } from "../src/ids.mjs";
@@ -18,11 +19,13 @@ import { startNear } from "../src/near.mjs";
 import { endpoint } from "../src/omp/endpoint.mjs";
 import { lines } from "../src/omp/room.mjs";
 import { LIMITS } from "../src/rules.mjs";
-import { readStatus, writeStatus } from "../src/status.mjs";
+import { pendingRedial, readAnswers, readLast, readStatus, requestRedial, writeStatus } from "../src/status.mjs";
 import { tempDir } from "./helpers.mjs";
 
 const LAPTOP = { slot: 1, policy: "reply-only", connect: false };
 const SERVER = { slot: 2, policy: "trusted", connect: true, ssh: "server" };
+const STUDIO = { slot: 3, policy: "trusted", connect: true, ssh: "studio" };
+const REPLIES = { hours: 24, perRequest: 10, perHour: 60 };
 const HELLO = { t: "hello", link: 1, name: "laptop", version: "0", policy: "trusted" };
 const FAR_BIN = fileURLToPath(new URL("../bin/far.mjs", import.meta.url));
 
@@ -91,13 +94,14 @@ test("a pending launch cannot follow a config change into another room", async (
   assert.match(messages[0], /daemon folder changed/);
 });
 
-/** A config in a temporary folder; `write` changes it. */
+/** A config in a temporary folder; `write` changes it by hand, `save` as the dashboard does. */
 function setup(daemonDir, self, peers) {
   const configPath = join(tempDir("omp-fed-config-"), "federation.json");
   const config = { version: 1, enabled: true, self, daemonDir, peers };
   const write = (changes) => writeFileSync(configPath, JSON.stringify({ ...config, ...changes }));
+  const save = (peersNow, enabled = true) => commitConfig(configPath, readFileSync(configPath, "utf8"), { ...config, peers: peersNow, enabled });
   write({});
-  return { configPath, state: stateDir(configPath), write };
+  return { configPath, state: stateDir(configPath), write, save };
 }
 
 function farEnd(t, configPath, peer = "laptop") {
@@ -131,7 +135,11 @@ function nearEnd(t, configPath) {
   const exits = [];
   const near = startNear({
     configPath,
-    dial: () => children[children.push(fakeChild()) - 1],
+    dial: (self, peer) => {
+      const child = Object.assign(fakeChild(), { ssh: peer.ssh });
+      children.push(child);
+      return child;
+    },
     log: (text) => said.push(text),
     exit: (code) => exits.push(code),
   });
@@ -174,7 +182,8 @@ test("bin/far.mjs ends after it is switched off although nobody reads its stdout
   // `exit`, not `close`: that would wait for stdout to be read.
   const [code] = await once(child, "exit", { signal: AbortSignal.timeout(10_000) });
   assert.notEqual(code, 0, "stdout was not blocked");
-  assert.equal(existsSync(status), false);
+  assert.equal(readStatus(state, "laptop", Date.now()), undefined);
+  assert.ok(readLast(state, "laptop"), "only the last connection survives shutdown");
 });
 
 test("a far end whose output is never taken is killed at the deadline instead of exiting", { timeout: 10_000 }, async (t) => {
@@ -411,6 +420,324 @@ test("permissions outlive a connection, but not a new pairing or the peer's remo
   assert.equal(isOpen(peer), true);
   revokeAnswers({ self: "desktop", peers: {} }, dir);
   assert.equal(isOpen(peer), false);
+});
+
+/** The far ends of `children` say hello, and the near end has taken that in. */
+async function connected(state, ...children) {
+  for (const child of children) child.stdout.write(wire({ ...HELLO, name: child.ssh }));
+  await until(() => children.every((child) => readStatus(state, child.ssh, Date.now())?.state === "connected"));
+}
+
+/** Timers and the wall clock apart, as on a machine: `jump` moves only the clock. */
+function twoClocks(t) {
+  let now = Date.now();
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  t.mock.method(Date, "now", () => now);
+  return {
+    jump: (ms) => (now += ms),
+    pass: (ms) => {
+      for (let left = ms; left > 0; left -= 5_000) {
+        now += Math.min(left, 5_000);
+        t.mock.timers.tick(Math.min(left, 5_000));
+      }
+    },
+  };
+}
+
+test("a request to dial anew bounces that peer only, also in the tick that takes up an edit", { timeout: 10_000 }, async (t) => {
+  const daemon = await fakeDaemon(t);
+  const { configPath, state, save } = setup(daemon.dir, "laptop", { server: SERVER, studio: STUDIO });
+  mockTime(t);
+  const { children } = nearEnd(t, configPath);
+  await until(() => children[1]?.sent.length);
+  const [server, studio] = children;
+  await connected(state, server, studio);
+
+  pass(t, 5_000);
+  requestRedial(state, "server");
+  pass(t, 5_000);
+  assert.equal(server.killed, true);
+  assert.equal(studio.killed, undefined);
+  assert.equal(children.length, 3);
+  assert.equal(pendingRedial(state, "server"), false);
+  assert.equal(readStatus(state, "server", Date.now()).state, "connecting");
+  assert.ok(readLast(state, "server"));
+
+  // One from before the dial there is now is met by it.
+  writeFileSync(join(state, "server.redial.json"), JSON.stringify({ at: Date.now() - 1_000 }));
+  pass(t, 5_000);
+  assert.equal(pendingRedial(state, "server"), false);
+  assert.equal(children.length, 3);
+
+  save({ server: SERVER, studio: { ...STUDIO, share: ["title"] } });
+  requestRedial(state, "server");
+  pass(t, 5_000);
+  assert.equal(studio.killed, true);
+  assert.equal(children[2].killed, true);
+  assert.equal(children.length, 5);
+  assert.equal(pendingRedial(state, "server"), false);
+});
+
+test("a concurrent edit during reload cannot orphan an SSH child", async (t) => {
+  const daemon = await fakeDaemon(t);
+  const peers = { server: SERVER, studio: STUDIO, worker: { ...SERVER, slot: 4, ssh: "worker" } };
+  const { configPath, write } = setup(daemon.dir, "laptop", peers);
+  mockTime(t);
+  const { children } = nearEnd(t, configPath);
+  await until(() => children[2]?.sent.length);
+  const [server, studio, worker] = children;
+  // As the first removed child exits, another editor puts studio back. The first
+  // snapshot must still retire the original studio or the next tick will create a duplicate.
+  server.kill = () => {
+    server.killed = true;
+    write({ peers: { studio: STUDIO, worker: peers.worker } });
+  };
+  write({ peers: { worker: peers.worker } });
+  pass(t, 5_000);
+  assert(server.killed && studio.killed);
+  pass(t, 5_000);
+  assert.deepEqual(children.filter(c => !c.killed).map(c => c.ssh).sort(), ["studio", "worker"]);
+  assert(!worker.killed);
+});
+
+test("rapid dashboard transitions retire only affected trusted diallers", async (t) => {
+  const daemon = await fakeDaemon(t);
+  const peers = { server: SERVER, studio: STUDIO };
+  const { configPath, save } = setup(daemon.dir, "laptop", peers);
+  mockTime(t);
+  const { children } = nearEnd(t, configPath);
+  await until(() => children[1]?.sent.length);
+  for (const change of [{ studio: STUDIO }, { ...peers, server: { ...SERVER, policy: "disabled" } }]) {
+    const server = children.findLast(c => c.ssh === "server");
+    save(change);
+    save(peers);
+    pass(t, 5_000);
+    assert(server.killed);
+    assert(!children[1].killed, "studio was not edited");
+    assert.equal(children.filter(c => !c.killed && c.ssh === "server").length, 1);
+  }
+  const active = children.filter(c => !c.killed);
+  save(peers, false);
+  save(peers);
+  pass(t, 5_000);
+  assert(active.every(c => c.killed));
+  assert.equal(children.filter(c => !c.killed).length, 2);
+});
+
+test("a request to dial anew ends the wait after a refusal", { timeout: 10_000 }, async (t) => {
+  const daemon = await fakeDaemon(t);
+  const { configPath, state } = setup(daemon.dir, "laptop", { server: SERVER });
+  mockTime(t);
+  const { children } = nearEnd(t, configPath);
+  await until(() => children[0]?.sent.length);
+  children[0].stdout.write(wire({ t: "bye", why: "disabled there" }));
+  await until(() => children[0].killed);
+  const status = readStatus(state, "server", Date.now());
+  assert.deepEqual([status.retryAt, status.shown], [Date.now() + 600_000, 0]);
+  pass(t, 5_000);
+  assert.equal(children.length, 1);
+  requestRedial(state, "server");
+  pass(t, 5_000);
+  assert.equal(children.length, 2);
+});
+
+test("after a sleep live links are dialled anew and refused ones wait, also when the clock goes back", { timeout: 10_000 }, async (t) => {
+  const daemon = await fakeDaemon(t);
+  const { configPath, state } = setup(daemon.dir, "laptop", { server: SERVER, studio: STUDIO });
+  const clock = twoClocks(t);
+  const { children } = nearEnd(t, configPath);
+  const dialled = (ssh) => children.filter((child) => child.ssh === ssh).length;
+  await until(() => children[1]?.sent.length);
+  await connected(state, children[0]);
+  children[1].stdout.write(wire({ t: "bye", why: "disabled there" }));
+  await until(() => children[1].killed);
+
+  clock.jump(100_000);
+  clock.pass(5_000);
+  assert.equal(children[0].killed, true);
+  clock.pass(5_000);
+  assert.deepEqual([dialled("server"), dialled("studio")], [2, 1]);
+
+  const wait = () => readStatus(state, "studio", Date.now()).retryAt - Date.now();
+  const before = wait();
+  clock.jump(-3_600_000);
+  clock.pass(5_000);
+  assert.equal(wait(), before - 5_000, "the hour that the clock went back is not added");
+  clock.pass(600_000 - 15_000); // the rest of the ten minutes, by the timers
+  assert.equal(dialled("studio"), 2);
+});
+
+test("an edit of one peer leaves the other's link and reply windows, and a quick pause does not", { timeout: 10_000 }, async (t) => {
+  const daemon = await fakeDaemon(t);
+  const held = { ...SERVER, policy: "reply-only" };
+  const { configPath, state, save } = setup(daemon.dir, "laptop", { server: held, studio: STUDIO });
+  mockTime(t);
+  const { children } = nearEnd(t, configPath);
+  await until(() => children[1]?.sent.length);
+  const [server, studio] = children;
+  const key = "123456789abcdef0";
+  server.stdout.write(wire({ ...HELLO, name: "server" }, { t: "roster", room: "joined", sessions: [{ pid: 42, key }] }));
+  const standing = () => daemon.members.find((m) => m.pid === standIn(SERVER.slot, 42) && m.attached);
+  await until(standing);
+  standing().socket.write(wire({ t: "deliver", id: "ask", fromPid: 100, from: "Main", to: "Main", body: "ready?" }));
+  await until(() => server.sent.some((frame) => frame.t === "send"));
+  const asked = server.sent.find((frame) => frame.t === "send");
+  const answer = (id) => server.stdout.write(wire({
+    t: "send", id, from: { pid: 42, agent: "Main", key }, to: { pid: 100, agent: "Main", key: asked.from.key }, body: "yes",
+  }));
+  const used = () => readAnswers(state, "server").open[0]?.used;
+
+  save({ server: held, studio: { ...STUDIO, ssh: "moved" } });
+  answer("before the helper looked");
+  await until(() => used() === 1);
+  pass(t, 5_000);
+  assert.equal(server.killed, undefined);
+  assert.equal(studio.killed, true);
+  assert.equal(children[2].ssh, "moved");
+  answer("after it did");
+  await until(() => used() === 2);
+  assert.deepEqual(server.sent.filter((frame) => frame.t === "receipt"), []);
+
+  save({ server: { ...held, policy: "disabled" }, studio: { ...STUDIO, ssh: "moved" } });
+  save({ server: held, studio: { ...STUDIO, ssh: "moved" } });
+  pass(t, 5_000);
+  assert.equal(server.killed, true);
+  assert.equal(children[2].killed, undefined);
+  assert.deepEqual(readAnswers(state, "server").open, []);
+});
+
+test("an invalid config stops every link and takes no permission away", { timeout: 10_000 }, async (t) => {
+  const daemon = await fakeDaemon(t);
+  const { configPath, state } = setup(daemon.dir, "laptop", { server: { ...SERVER, policy: "reply-only" }, studio: STUDIO });
+  mockTime(t);
+  const { children, exits } = nearEnd(t, configPath);
+  await until(() => children[1]?.sent.length);
+  const answers = readFileSync(join(state, "server.answers.json"), "utf8");
+  writeFileSync(configPath, "{");
+  pass(t, 5_000);
+  assert.deepEqual(children.map((child) => child.killed), [true, true]);
+  assert.equal(readFileSync(join(state, "server.answers.json"), "utf8"), answers);
+  pass(t, 200);
+  assert.deepEqual(exits, [0]);
+});
+
+test("nothing is left of a peer that was removed, by a save or by hand", { timeout: 10_000 }, async (t) => {
+  const daemon = await fakeDaemon(t);
+  const { configPath, state, save, write } = setup(daemon.dir, "laptop", { server: { ...SERVER, policy: "reply-only" }, studio: STUDIO });
+  mockTime(t);
+  const { children } = nearEnd(t, configPath);
+  const left = (name) => readdirSync(state).filter((file) => file.startsWith(`${name}.`));
+  await until(() => children[1]?.sent.length);
+  await connected(state, ...children);
+
+  save({ studio: STUDIO });
+  requestRedial(state, "server"); // one that came too late
+  pass(t, 5_000);
+  assert.deepEqual(left("server"), []);
+  assert.equal(children[1].killed, undefined);
+
+  write({ peers: {} });
+  pass(t, 5_000);
+  assert.deepEqual(left("studio"), []);
+});
+
+test("a helper that ends after its peer was removed leaves nothing of it", () => {
+  const { configPath, state, write } = setup(tempDir(), "laptop", { server: SERVER });
+  const file = statusFile(state, "server", "near", configPath);
+  file.write({ state: "connected" });
+  file.remove();
+  assert.equal(readStatus(state, "server", Date.now()), undefined);
+  assert.ok(readLast(state, "server"), "of a configured one, when it was last up stays");
+
+  const again = statusFile(state, "server", "near", configPath);
+  again.write({ state: "connecting" });
+  assert.equal(readStatus(state, "server", Date.now()).lastConnected, readLast(state, "server"));
+  write({ peers: {} });
+  again.remove();
+  assert.deepEqual(readdirSync(state), []);
+});
+
+test("a far end stays over an edit of another peer and ends at a quick pause of its own", { timeout: 10_000 }, async (t) => {
+  const daemon = await fakeDaemon(t);
+  const studio = { slot: 3, policy: "reply-only", connect: false };
+  const { configPath, state, write, save } = setup(daemon.dir, "desktop", { laptop: LAPTOP, studio });
+  mockTime(t);
+  const end = farEnd(t, configPath);
+  end.say(HELLO);
+  await until(() => daemon.members[0]?.attached);
+  const session = { pid: 100, key: "a".repeat(16) };
+  answersFor(state, "studio", "desktop", { ...studio, replies: REPLIES }).asked(session, "Main", session, Date.now());
+
+  write({ peers: { laptop: LAPTOP } });
+  pass(t, 5_000);
+  assert.equal(end.bye(), undefined);
+  assert.equal(existsSync(join(state, "studio.answers.json")), false);
+  assert.equal(readStatus(state, "laptop", Date.now()).state, "connected");
+
+  save({ laptop: { ...LAPTOP, policy: "disabled" } });
+  save({ laptop: LAPTOP });
+  pass(t, 5_000);
+  await until(() => end.bye());
+  assert.equal(end.bye().soon, true);
+});
+
+test("damaged connection markers retire old links without blocking new ones", async (t) => {
+  const daemon = await fakeDaemon(t);
+  const peers = { laptop: { ...LAPTOP, policy: "trusted" }, server: SERVER };
+  const { configPath, state, write } = setup(daemon.dir, "desktop", peers);
+  mockTime(t);
+  const { children } = nearEnd(t, configPath);
+  await until(() => children[0]?.sent.length);
+  await connected(state, children[0]);
+  writeFileSync(join(state, "epochs.json"), "{");
+  write({ peers: { ...peers, studio: STUDIO } });
+  pass(t, 5_000);
+  assert(children[0].killed);
+  const replacement = children.find(c => c.ssh === "server" && !c.killed);
+  assert(replacement);
+  await connected(state, replacement);
+  const far = farEnd(t, configPath);
+  far.say(HELLO);
+  assert.equal(far.sent[0].t, "hello");
+  assert.equal(readStatus(state, "laptop", Date.now()).state, "connected");
+});
+
+test("a delayed hello cleans up only against the policy that passed the last watch", async (t) => {
+  const daemon = await fakeDaemon(t);
+  const { configPath, state, save } = setup(daemon.dir, "desktop", { laptop: LAPTOP });
+  mockTime(t);
+  const end = farEnd(t, configPath);
+  const studio = { slot: 3, policy: "reply-only", connect: false };
+  save({ laptop: LAPTOP, studio });
+  const session = { pid: 100, key: "a".repeat(16) };
+  answersFor(state, "studio", "desktop", { ...studio, replies: REPLIES }).asked(session, "Main", session, Date.now());
+  writeStatus(state, "studio", { role: "far", state: "connected" });
+  pass(t, 5_000);
+  end.say(HELLO);
+  await until(() => daemon.members[0]?.attached);
+  assert.equal(readAnswers(state, "studio").open.length, 1);
+  assert.equal(readStatus(state, "studio", Date.now()).state, "connected");
+});
+
+test("a receiver closes after rapid off/on, pause/resume or remove/re-add between watches", async (t) => {
+  mockTime(t);
+  for (const policy of ["trusted", "reply-only"]) {
+    for (const change of ["off", "pause", "remove"]) {
+      const daemon = await fakeDaemon(t);
+      const peers = { laptop: { ...LAPTOP, policy } };
+      const { configPath, save } = setup(daemon.dir, "desktop", peers);
+      const end = farEnd(t, configPath);
+      end.say(HELLO);
+      await until(() => daemon.members[0]?.attached);
+      if (change === "off") save(peers, false);
+      if (change === "pause") save({ laptop: { ...LAPTOP, policy: "disabled" } });
+      if (change === "remove") save({});
+      save(peers);
+      pass(t, 5_000);
+      assert.equal(end.bye()?.soon, true, `${policy} ${change}`);
+      await until(() => !daemon.members[0].open);
+    }
+  }
 });
 
 test("a helper that was taken over neither writes over nor removes its successor's status", () => {

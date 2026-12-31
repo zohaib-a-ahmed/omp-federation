@@ -17,9 +17,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { stateDir } from "../src/config.mjs";
 import { standIn } from "../src/ids.mjs";
 import { startNear } from "../src/near.mjs";
+import { pendingRedial, requestRedial } from "../src/status.mjs";
 import { exited, laboratory, running, until } from "./room-fixture.mjs";
 
-const ALL = ["title", "cwd", "status"];
+const ALL = ["title", "cwd", "status", "topology"];
 let failures = 0;
 let checks = 0;
 
@@ -211,6 +212,18 @@ async function run() {
   injected("for what was left of it", await V1.write(atServer.laptop(100), "after-cut-2"));
   failed("and not more", await V1.write(atServer.laptop(100), "after-cut-3"));
 
+  // A pause and a resume while the far end is gone: the reconnect does not bring the question back.
+  injected("the laptop asks before a pause", await L1.write(atLaptop.server(100), "question-pause"));
+  await until("the asker on the server", () => V1.stand(atServer.laptop(100)));
+  await cut("laptop", "server");
+  await sees(L1, [], "the server to leave the laptop's list before the pause");
+  lab.saveConfig(laptop, { server: { ...laptopPeers.server, policy: "disabled" } });
+  lab.saveConfig(laptop, laptopPeers);
+  await sees(L1, laptopSees, "the server back on the laptop after the pause", 30_000);
+  await delay(3_000); // several rounds of rosters
+  check("a pause made while the far end was gone is not undone", !V1.stand(atServer.laptop(100)), V1.others());
+  failed("so the server cannot answer", await V1.write(atServer.laptop(100), "after-pause"));
+
   // The accepting side restricts: the studio may only answer the server.
   check("the studio sees nobody of a server that only takes answers", !S1.stand(atStudio.server(100)) && !S1.stand(atStudio.server(101)), S1.others());
   failed("so it cannot write first", await S1.write(atStudio.server(100), "studio-unasked"));
@@ -329,15 +342,44 @@ async function run() {
   nears.laptop = await near(laptop, { "server-host": server });
   await sees(L1, laptopSees, "the laptop connected again", 20_000);
 
+  // Direct links only, in both directions on a real near/far connection. The
+  // desktop learns of the laptop's link, not the laptop's sessions.
+  await until("the first network report in both directions", () =>
+    lab.status(desktop, "server")?.topology && lab.status(server, "desktop")?.topology, 30_000);
+  const here = lab.status(desktop, "server").topology;
+  const there = lab.status(server, "desktop").topology;
+  check("the desktop sees who dials the server", here.some(edge => edge.name === "laptop" && !edge.connect), here);
+  check("the server sees the desktop dial the studio", there.length === 1 && there[0].name === "studio" && there[0].connect, there);
+  check("no reports go to the reply-only laptop", !lab.status(laptop, "server")?.topology && !wireOf("laptop", "server").received.includes('"topology"'));
+  check("reports create no indirect sessions", D1.sees() === numbers(...desktopSees));
+
+  // Dialled anew on request, and edited: each touches its own pair and no other.
+  const toServer = () => wireOf("desktop", "server");
+  const toStudio = () => wireOf("desktop", "studio");
+  const redialled = (from, old) => until(`a new far end for the desktop`, () => from() && from() !== old, 30_000);
+  let untouched = toServer();
+  let previous = toStudio();
+  requestRedial(stateDir(desktop.configPath), "studio");
+  await redialled(toStudio, previous);
+  check("a request to dial anew leaves the other wire up", toServer() === untouched && !pendingRedial(stateDir(desktop.configPath), "studio"));
+  await sees(D1, desktopSees, "the studio back after the request", 20_000);
+  previous = toStudio();
+  lab.saveConfig(desktop, { ...desktopPeers, studio: dialPeer(3, "studio-host", ["title"]) });
+  await redialled(toStudio, previous);
+  check("editing one peer leaves the other wire up", toServer() === untouched);
+  previous = toStudio();
+  lab.saveConfig(desktop, desktopPeers);
+  await redialled(toStudio, previous);
+  await sees(D1, desktopSees, "the studio back after the edits", 20_000);
+
   // Switched off on the accepting side: one peer, then everything.
-  const before = wireOf("desktop", "server");
+  untouched = toServer();
   lab.writeConfig(server, { ...serverPeers, laptop: acceptPeer(4, ["title", "status"], { policy: "disabled" }) });
   await sees(L1, [], "a disabled peer to lose the server", 20_000);
-  await until("the desktop to dial again", () => wireOf("desktop", "server") && wireOf("desktop", "server") !== before, 30_000);
-  await sees(D1, desktopSees, "the desktop back by itself", 30_000);
-  injected("the other peers come back by themselves", await D1.write(atDesktop.server(100), "still-here"));
   await until("the laptop to be turned away", () => turnedAway("laptop", "server", "disabled there"), 30_000);
   check("the disabled one stays out", L1.sees() === "", L1.sees());
+  check("the far end of another peer stays", toServer() === untouched);
+  injected("and still delivers", await D1.write(atDesktop.server(100), "still-here"));
 
   lab.writeConfig(server, serverPeers, { enabled: false });
   await sees(D1, [atDesktop.studio(100), atDesktop.studio(101)], "the server to leave the desktop", 20_000);
@@ -365,7 +407,7 @@ async function run() {
   await sees(L1, [], "the server to leave the laptop");
   await until("the laptop to leave the server", () => !wireOf("laptop", "server") && !V1.stand(atServer.laptop(100)), 20_000);
   check("off on the dialling side ends its helper cleanly and leaves the others", nears.laptop.code === 0 && V1.sees() === numbers(...serverSees), [nears.laptop.said, V1.others()]);
-  await until("its status file to go", () => !existsSync(join(stateDir(laptop.configPath), "server.status.json")), 10_000);
+  await until("its status to go", () => !lab.status(laptop, "server"), 10_000);
   stopNear(nears.laptop);
   lab.writeConfig(laptop, laptopPeers);
   nears.laptop = await near(laptop, { "server-host": server });
@@ -377,6 +419,8 @@ async function run() {
   lab.writeConfig(laptop, {});
   await until("the near end without a peer to end", () => nears.laptop.code !== undefined, 20_000);
   await until("the laptop to leave the server again", () => !wireOf("laptop", "server") && !V1.stand(atServer.laptop(100)), 20_000);
+  const ofServer = ["status", "answers", "redial"].filter((kind) => existsSync(join(stateDir(laptop.configPath), `server.${kind}.json`)));
+  check("nothing is left of a removed peer", ofServer.length === 0, ofServer);
   stopNear(nears.laptop);
   lab.writeConfig(laptop, laptopPeers);
   nears.laptop = await near(laptop, { "server-host": server });
@@ -392,8 +436,10 @@ async function run() {
   const statusFiles = [
     [laptop, "server"], [desktop, "server"], [desktop, "studio"], [studio, "server"], [studio, "desktop"],
     [server, "laptop"], [server, "desktop"], [server, "studio"],
-  ].map(([room, peer]) => join(stateDir(room.configPath), `${peer}.status.json`)).filter((file) => existsSync(file));
-  check("no status file is left", statusFiles.length === 0, statusFiles);
+  ].map(([room, peer]) => join(stateDir(room.configPath), `${peer}.status.json`))
+    // Of a link that was up, the time of that stays.
+    .filter((file) => existsSync(file) && !JSON.parse(readFileSync(file, "utf8")).ended);
+  check("no status is left", statusFiles.length === 0, statusFiles);
   for (const room of rooms) room.anchor.close();
   await until("the daemons to exit by themselves", () => rooms.every((room) => !running(room.child)), 40_000);
   check("the daemons exit by themselves once the helpers have let go", true);

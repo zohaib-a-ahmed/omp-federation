@@ -65,8 +65,15 @@ function fromStderr(text, code, name, target) {
   if (/Connection (?:timed out|refused|closed|reset)|Operation timed out|No route to host|Network is unreachable|kex_exchange_identification/i.test(text)) {
     return step(`cannot reach ${target}; check that it is awake, reachable and runs an SSH server`);
   }
+  if (/untrusted mount point/i.test(text)) {
+    return step(`Windows blocked a junction on ${name}. Use a GitHub install instead of a link, or set Helper path to the physical bin/far.mjs`, "helper");
+  }
   if (/Cannot find module|MODULE_NOT_FOUND/.test(text)) {
-    return step(`no far end at the helper path there: install the plugin on ${name}, or set its Helper path here`, "helper");
+    // Node can report a blocked Windows junction exactly like a missing file.
+    const hint = /Cannot find module ['"][A-Za-z]:[\\/]/i.test(text)
+      ? " On Windows, SSH may not follow a plugin link. Use a GitHub install or the physical path to bin/far.mjs."
+      : "";
+    return step(`cannot load the helper on ${name}. Check the installation and Helper path.${hint}`, "helper");
   }
   if (code === 127 || /command not found|is not recognized|cannot find the path specified|node(?:\.exe)?: (?:not found|No such file or directory)/i.test(text)) {
     return step("Node was not found there; set Node path to its full path (no spaces)", "node");
@@ -92,8 +99,19 @@ function fromReason(why, self, name) {
   if (why === "the config there is not valid") return `open /federation on ${name} to see what is wrong`;
   if (why.startsWith("expected the name")) return `check this machine's name (${self}) and the --peer of its forced command on ${name}`;
   if (why.startsWith("calls itself")) return "the name here must be the one it gives itself; also check that the SSH destination is the right machine";
-  if (why.includes("another version of the helper")) return "install the same release on both, restart omp, then choose Reconnect";
+  if (why.includes("another version of the helper")) {
+    return "install the same release on both and restart omp on each; then, on the side that connects, open the machine and choose Reconnect";
+  }
   return undefined;
+}
+
+/**
+ * The next step for what a live connection last said, without dialling; undefined when it is nothing known.
+ * `target` is the SSH destination, absent on the side that does not dial and so has nothing of ssh to read.
+ */
+export function advise(detail, { self, name, target }) {
+  if (!detail) return undefined;
+  return fromReason(detail, self, name) ?? (target === undefined ? undefined : fromStderr(detail, undefined, name, target)?.problem);
 }
 
 /**
@@ -225,6 +243,18 @@ export async function doctor({ configPath, inspect }, name, { dial, timeoutMs, w
   if (!helper.ok) report.push(`this machine: ${helper.text}`);
   /** What the helper of this peer last wrote, if anything recent. */
   const status = () => readStatus(stateDir(configPath), name, Date.now());
+  const checkVersion = (current) => {
+    if (!current?.version || current.version === VERSION) return;
+    ok = false;
+    report.push(`The helper running here is version ${clean(current.version, 40)}, not ${VERSION}: restart needed.`,
+      peer.connect ? "Try Reconnect first. If the helper does not respond, choose Restart helper." : `On ${name}, open ${config.self} and choose Reconnect.`,
+      "If versions still differ, restart omp in this session.");
+  };
+  const nobodyStarts = (theirPolicy) => {
+    if (peer.policy !== "reply-only" || theirPolicy !== "reply-only") return;
+    ok = false;
+    report.push(`Both sides only answer, so nobody can start a message; set "They may" to "Start messages" on one side.`);
+  };
 
   if (!peer.connect) {
     const current = status();
@@ -232,6 +262,8 @@ export async function doctor({ configPath, inspect }, name, { dial, timeoutMs, w
       current?.state === "connected" ? `${name}: connected (${current.sessions} sessions).` : `${name}: no incoming connection.`,
       `To test SSH on ${name}, open /federation, choose ${config.self} and select Check.`,
     );
+    nobodyStarts(current?.theirPolicy);
+    checkVersion(current);
     const { line, reason } = forcedCommand(name, configPath, which);
     return { ...done(ok), keyLine: line ?? reason };
   }
@@ -244,26 +276,27 @@ export async function doctor({ configPath, inspect }, name, { dial, timeoutMs, w
   const result = await checkPeer({ self: config.self, name, peer, dial, timeoutMs });
   // Read after the dial: that was our own, the helper may still sit out the pause after an earlier refusal.
   const current = status();
+  checkVersion(current);
   if (!result.ok) {
     report.push(`${name}: FAILED: ${result.problem}`);
-    if (current?.state === "closed") report.push("The helper waits before it dials again; after fixing this, choose Reconnect.");
+    if (current?.state === "closed") {
+      report.push(`The helper waits before it dials again; after fixing this, open ${name} in /federation and choose Reconnect.`);
+    }
     return done(false, result.pathIssue);
   }
 
   report.push(`${name}: ok (version ${result.version || "unknown"}; there it lets us ${result.theirPolicy === "trusted" ? "start messages" : "only answer"})`);
   if (result.version !== VERSION) {
     ok = false;
-    report.push(`Its version differs from ${VERSION} here: install the same release on both and restart omp.`);
+    report.push(`Its version differs from ${VERSION} here: install the same release on both and restart omp on each.`);
   }
-  if (peer.policy === "reply-only" && result.theirPolicy === "reply-only") {
-    ok = false;
-    report.push(`Both sides only answer, so nobody can start a message; set "They may" to "Start messages" on one side.`);
-  }
-  if (!current) report.push("connection: not up yet. The helper connects while a session is open here; choose Reconnect to start it now.");
-  else if (current.state === "connected") report.push(`connection: up (sessions shown here: ${current.sessions}).`);
+  nobodyStarts(result.theirPolicy);
+  if (!current) {
+    report.push(`connection: not up yet. The helper connects while a session is open here; open ${name} in /federation and choose Reconnect to start it now.`);
+  } else if (current.state === "connected") report.push(`connection: up (sessions shown here: ${current.sessions}).`);
   else if (current.state === "closed") {
     ok = false;
-    report.push(`connection: down. The helper waits to retry after '${clean(current.detail, LIMITS.error)}'; choose Reconnect to dial now.`);
+    report.push(`connection: down. The helper waits to retry after '${clean(current.detail, LIMITS.error)}'; open ${name} in /federation and choose Reconnect to dial now.`);
   } else report.push("connection: the helper is connecting now.");
   return done(ok);
 }

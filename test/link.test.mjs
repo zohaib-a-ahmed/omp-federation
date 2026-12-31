@@ -50,7 +50,7 @@ function fakeRoom(sessions) {
 function side(t, { self, name, sessions, policy = "trusted", share = [], answers }) {
   const room = fakeRoom(sessions);
   const peer = { slot: 1, policy, share, replies: REPLIES };
-  const end = { self, name, room, sent: [], closed: [], other: undefined };
+  const end = { self, name, room, sent: [], closed: [], changes: 0, other: undefined };
   end.link = new Link({
     self,
     name,
@@ -63,7 +63,7 @@ function side(t, { self, name, sessions, policy = "trusted", share = [], answers
       end.other?.link.line(JSON.parse(text), text.length);
     },
     close: (why, waitMs) => end.closed.push([why, waitMs]),
-    changed() {},
+    changed: () => end.changes++,
     answers: policy === "reply-only" ? (answers ?? new Answers(REPLIES)) : undefined,
   });
   t.after(() => end.link.end("test over"));
@@ -74,6 +74,8 @@ const feed = (end, value) => end.link.line(value, JSON.stringify(value).length);
 const hello = (name, more) => ({ t: "hello", link: 1, name, version: "1.0.0", policy: "trusted", ...more });
 const serverKey = sessionKey("server", SERVER.sessionId);
 const desktopKey = sessionKey("desktop", DESKTOP.sessionId);
+const HINT = "It may have arrived; check before sending it again.";
+const lostError = `Unconfirmed: the connection to server was lost. ${HINT}`;
 const theirSession = { pid: 200, key: serverKey, title: "serving" };
 const roster = (sessions = [theirSession], room = "joined") => ({ t: "roster", room, sessions });
 
@@ -127,7 +129,9 @@ test("hello comes first, chatter before it is skipped and quoted, anything else 
   assert.equal(end.link.status.state, "connecting");
   assert.equal(end.link.status.detail, "said: 'Welcome to the box'");
   feed(end, hello("server", { policy: "reply-only" }));
-  assert.deepEqual(end.link.status, { state: "connected", detail: "", sessions: 0, leftOut: 0, theirPolicy: "reply-only" });
+  assert.deepEqual(end.link.status, {
+    state: "connected", detail: "", sessions: 0, leftOut: 0, shown: 0, theirPolicy: "reply-only",
+  });
   feed(end, { t: "ping" });
   assert.deepEqual(end.sent.at(-1), { t: "pong" });
   assert.deepEqual(end.closed, []);
@@ -307,7 +311,7 @@ test("what a replaced session here wrote or was sent goes to neither", (t) => {
     t: "receipt",
     id: "r1",
     outcome: "failed",
-    error: "Unconfirmed: that session was replaced.",
+    error: `Unconfirmed: that session was replaced. ${HINT}`,
   });
   feed(trusted, incoming({ id: "r3" }));
   assert.equal(trusted.sent.at(-1).error, "No such session.");
@@ -322,7 +326,7 @@ test("a replaced session there gets nothing meant for the old one", (t) => {
   const [{ id }] = end.room.arrived();
   const newKey = sessionKey("server", "next-session");
   feed(end, roster([{ pid: 200, key: newKey }]));
-  assert.deepEqual(end.room.answered(), [{ to: "Main", outcome: "failed", error: "Unconfirmed: that session on server was replaced." }]);
+  assert.deepEqual(end.room.answered(), [{ to: "Main", outcome: "failed", error: `Unconfirmed: that session on server was replaced. ${HINT}` }]);
   assert.equal(end.room.members.has(standIn(1, 200)), true, "the process is still there");
   assert.equal(end.link.delivered(id, { outcome: "injected" }), false, "its sender is gone");
   feed(end, incoming({ id: "r2" }));
@@ -337,7 +341,7 @@ test("a session that leaves the list is answered before its stand-in goes", (t) 
   ask(end, 200);
   feed(end, roster([]));
   assert.deepEqual(end.room.log, [
-    ["answer", standIn(1, 200), "q1", { to: "Main", outcome: "failed", error: "Unconfirmed: that session left the list of server." }],
+    ["answer", standIn(1, 200), "q1", { to: "Main", outcome: "failed", error: `Unconfirmed: that session left the list of server. ${HINT}` }],
     ["hide", standIn(1, 200)],
   ]);
 });
@@ -350,7 +354,7 @@ test("the end of the stream leaves what waited unconfirmed and no stand-in", asy
   const [{ id }] = end.room.arrived();
   end.link.end("closed the connection");
   await settle();
-  assert.deepEqual(end.room.answered(), [{ to: "Main", outcome: "failed", error: "Unconfirmed: the connection to server was lost." }]);
+  assert.deepEqual(end.room.answered(), [{ to: "Main", outcome: "failed", error: lostError }]);
   assert.equal(end.room.members.size, 0);
   assert.equal(end.link.delivered(id, { outcome: "injected" }), false);
   assert.equal(end.link.status.state, "closed");
@@ -363,15 +367,9 @@ test("the end of the stream leaves what waited unconfirmed and no stand-in", asy
   assert.deepEqual(end.closed, []);
 });
 
-test("silence ends the stream after 40 s, and a receipt is waited for 35 s", (t) => {
+test("silence ends the stream after 40 s", (t) => {
   mockTime(t);
   const end = lone(t);
-  ask(end, 200);
-  const { id } = end.sent.find((l) => l.t === "send");
-  t.mock.timers.tick(36_000);
-  end.link.expire(Date.now());
-  feed(end, { t: "receipt", id, outcome: "injected" });
-  assert.deepEqual(end.room.answered(), []);
   t.mock.timers.tick(40_000);
   end.link.expire(Date.now());
   assert.deepEqual(end.closed, []);
@@ -384,6 +382,110 @@ test("silence ends the stream after 40 s, and a receipt is waited for 35 s", (t)
   feed(slept, incoming());
   assert.deepEqual(slept.closed, [["no answer", 0]]);
   assert.equal(slept.room.arrived().length, 0);
+
+  const clockReset = lone(t);
+  clockReset.link.expire(Date.now() - 3_600_000);
+  assert.deepEqual(clockReset.closed, [["no answer", 0]]);
+});
+
+test("a message without a receipt is answered as unconfirmed once, before omp gives up after 40 s", (t) => {
+  mockTime(t);
+  const late = `Unconfirmed: no receipt came from server in time. ${HINT}`;
+  // Sent right after a check, the worst case for one that runs every 5 s.
+  const end = lone(t);
+  t.mock.timers.tick(1);
+  ask(end, 200);
+  const sentAt = Date.now();
+  const { id } = end.sent.find((l) => l.t === "send");
+  t.mock.timers.tick(4_999);
+  for (let tick = 0; tick < 7 && !end.room.answered().length; tick++) {
+    end.link.expire(Date.now());
+    if (!end.room.answered().length) t.mock.timers.tick(5_000);
+  }
+  assert.ok(Date.now() - sentAt > 30_000 && Date.now() - sentAt <= 35_000, `${Date.now() - sentAt}`);
+  assert.deepEqual(end.room.answered(), [{ to: "Main", outcome: "failed", error: late }]);
+
+  // A receipt that still comes, another check and the end of the stream add no second answer.
+  feed(end, { t: "receipt", id, outcome: "injected" });
+  end.link.expire(Date.now());
+  feed(end, roster([]));
+  end.link.end("lost");
+  assert.equal(end.room.answered().length, 1);
+
+  // One that has its receipt is not answered again.
+  const quick = lone(t);
+  ask(quick, 200);
+  feed(quick, { t: "receipt", id: quick.sent.at(-1).id, outcome: "injected" });
+  t.mock.timers.tick(31_000);
+  quick.link.expire(Date.now());
+  assert.deepEqual(quick.room.answered(), [{ to: "Main", outcome: "injected" }]);
+
+  // A clock set far back does not hold the answer.
+  const back = lone(t);
+  ask(back, 200);
+  back.link.expire(Date.now() - 31_000);
+  assert.deepEqual(back.room.answered(), [{ to: "Main", outcome: "failed", error: late }]);
+});
+
+test("a session that took the asker's place is told nothing of what it did not send", (t) => {
+  mockTime(t);
+  const cases = {
+    expiry: (end) => {
+      t.mock.timers.tick(31_000);
+      end.link.expire(Date.now());
+    },
+    "left the list": (end) => feed(end, roster([])),
+    "replaced there": (end) => feed(end, roster([{ pid: 200, key: sessionKey("server", "next-session") }])),
+    "stream over": (end) => end.link.end("lost"),
+  };
+  for (const [what, happens] of Object.entries(cases)) {
+    const end = lone(t);
+    ask(end, 200);
+    t.mock.timers.tick(1_000);
+    end.room.sessions.set(100, { ...DESKTOP, sessionId: "next-session" });
+    happens(end);
+    assert.deepEqual(end.room.answered(), [], what);
+  }
+});
+
+test("omp's receipt is passed on for as long as omp can give one", (t) => {
+  mockTime(t);
+  const end = lone(t);
+  feed(end, incoming());
+  feed(end, incoming({ id: "r2" }));
+  const [first, second] = end.room.arrived();
+  t.mock.timers.tick(36_000);
+  end.link.expire(Date.now());
+  assert.equal(end.link.delivered(first.id, { outcome: "woken" }), true);
+  t.mock.timers.tick(4_000);
+  feed(end, { t: "pong" });
+  t.mock.timers.tick(1);
+  end.link.expire(Date.now());
+  assert.equal(end.link.delivered(second.id, { outcome: "woken" }), false);
+});
+
+test("the status counts the sessions here that the far end is shown, and says so when that changes", (t) => {
+  mockTime(t);
+  const end = lone(t, { policy: "reply-only" });
+  t.mock.timers.tick(1_000);
+  assert.equal(end.link.status.shown, 0);
+  const before = end.changes;
+  ask(end, 200);
+  assert.deepEqual([end.link.status.shown, end.link.status.leftOut], [1, 0]);
+  assert.equal(end.changes, before + 1);
+  end.link.sync();
+  t.mock.timers.tick(1_000);
+  assert.equal(end.changes, before + 1, "the same list again is no change");
+  end.room.sessions.clear();
+  end.link.sync();
+  t.mock.timers.tick(1_000);
+  assert.deepEqual([end.link.status.shown, end.changes], [0, before + 2]);
+
+  const trusted = lone(t);
+  t.mock.timers.tick(1_000);
+  assert.equal(trusted.link.status.shown, 1);
+  trusted.link.end("lost");
+  assert.equal(trusted.link.status.shown, 0);
 });
 
 test("lines, stderr and lists have their limits", (t) => {

@@ -1,13 +1,13 @@
 // The one file that steers the plugin, by default ~/.omp/agent/federation.json. Strict on purpose: a typo
 // must never widen access, so anything unexpected makes the whole file invalid.
 
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { MAX_SLOT } from "./ids.mjs";
 
 const POLICIES = ["trusted", "reply-only", "disabled"];
-const SHARE = ["title", "cwd", "status"];
+const SHARE = ["title", "cwd", "status", "topology"];
 const REPLIES = { hours: [24, 168], perRequest: [10, 100], perHour: [60, 1000] }; // [default, most]; least is 1
 const CONFIG_KEYS = ["version", "enabled", "self", "daemonDir", "peers"];
 const PEER_KEYS = ["slot", "policy", "connect", "ssh", "node", "helper", "share", "replies"];
@@ -65,6 +65,7 @@ function checkPeer(peer, where) {
   if (!Array.isArray(share) || !share.every((item) => SHARE.includes(item)) || new Set(share).size !== share.length) {
     fail(`${where}.share must be a list of ${SHARE.join(", ")}, each at most once`);
   }
+  if (share.includes("topology") && policy !== "trusted") fail(`${where}.share needs a trusted peer for topology`);
   object(replies, `${where}.replies`);
   known(replies, Object.keys(REPLIES), `${where}.replies`);
   peer.share = share;
@@ -127,10 +128,21 @@ const pause = new Int32Array(new SharedArrayBuffer(4));
 export const jsonText = (value) => `${JSON.stringify(value, null, 2)}\n`;
 
 /** Replaces the file in one step: a reader sees the old text or the new one, never a part. */
-export function writeJson(file, value) {
+export function writeJson(file, value, previousMtimeMs) {
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temporary = `${file}.${process.pid}.tmp`;
-  writeFileSync(temporary, jsonText(value), { mode: 0o600 });
+  try {
+    writeFileSync(temporary, jsonText(value), { mode: 0o600 });
+    if (previousMtimeMs !== undefined) {
+      // A pause and resume can reuse both the original inode and the filesystem's timestamp tick.
+      // Advance the policy stamp before publishing the replacement, not after a reader can see it.
+      const seconds = Math.max(Date.now(), Math.ceil(previousMtimeMs) + 1) / 1000;
+      utimesSync(temporary, seconds, seconds);
+    }
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
+  }
   for (let attempt = 1; ; attempt++) {
     try {
       return renameSync(temporary, file);

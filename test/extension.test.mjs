@@ -95,6 +95,8 @@ function rig({ config = settings(), configPath, kind = "main", mode = "tui", age
     write,
     asked,
     rooms,
+    prepare: (systemPrompt, reason = "prompt") =>
+      handlers.before_agent_start({ reason, systemPrompt }, { agent: { kind }, mode })?.systemPrompt ?? systemPrompt,
     askedOps: () => asked.map((op) => op.op),
     timers: () => timers.map(([which, , ms]) => [which, ms]),
     connections: () => ({ opened, closed }),
@@ -113,6 +115,35 @@ test("only a main session in tui or rpc looks for the helper, after 3 s and ever
   for (const some of [{}, { mode: "rpc" }]) {
     assert.deepEqual(rig(some).timers(), [["once", 3_000], ["every", 60_000]], JSON.stringify(some));
   }
+});
+
+test("peer guidance follows local policy without disclosing peers or starting a connection", () => {
+  const base = Object.freeze(["host policy", "earlier extension"]);
+  const r = rig({ config: null, mode: "rpc" });
+  for (const inactive of [null, "{", settings({ enabled: false }), settings({ peers: {} }),
+    settings({ peers: { server: peer({ policy: "disabled" }) } }), settings({ daemonDir: tempDir() })]) {
+    if (inactive !== null) r.write(inactive);
+    assert.equal(r.prepare(base), base);
+  }
+
+  r.write(settings({ peers: { "private-host": peer({ ssh: "private-alias", policy: "reply-only" }) } }));
+  const guided = r.prepare(base);
+  assert.deepEqual(guided.slice(0, -1), base);
+  assert.match(guided.at(-1), /agent:\/\/peers\?all.*write agent:\/\/<number>.*SSH/);
+  assert.doesNotMatch(guided.at(-1), /private-host|private-alias/);
+  assert.deepEqual(r.prepare(guided), guided);
+  assert.deepEqual(rig({ config: acceptOnly() }).prepare(base), guided);
+  r.write(settings({ enabled: false }));
+  assert.equal(r.prepare(base), base);
+  assert.deepEqual(r.rooms, []);
+});
+
+test("peer guidance stays out of subagents, noninteractive sessions and revivals", () => {
+  const base = ["original"];
+  for (const options of [{ kind: "sub" }, { mode: "print" }, { mode: "json" }]) {
+    assert.equal(rig(options).prepare(base), base);
+  }
+  assert.equal(rig().prepare(base, "revive"), base);
 });
 
 test("a session that starts before the first config contacts nothing, then picks the config up by its minute check", async () => {

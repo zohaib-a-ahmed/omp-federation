@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { SPAN, standIn } from "../src/ids.mjs";
 import {
   Answers, exportSession, firstLine, importSession, LIMITS, message, NOT_ASKED, outgoingReceipt, receipt,
-  sessionKey, state,
+  sessionKey, state, unconfirmed,
 } from "../src/rules.mjs";
 
 const HOUR = 3600_000;
@@ -148,6 +148,15 @@ test("a reply-only peer reads no error text, and without the status nobody learn
     assert.deepEqual(outgoingReceipt(raw, { policy: "trusted", share: ["title"] }), { outcome: "injected" });
     assert.deepEqual(outgoingReceipt(raw, { policy: "trusted", share: ["status"] }), { outcome });
   }
+});
+
+test("what to do about an unconfirmed message arrives whole, except at a reply-only peer", () => {
+  const raw = { outcome: "failed", error: unconfirmed(`that session on ${"n".repeat(32)} was replaced`) };
+  assert.match(raw.error, /^Unconfirmed: .*\. It may have arrived; check before sending it again\.$/);
+  const sent = outgoingReceipt(raw, { policy: "trusted", share: [] });
+  assert.equal(sent.error, raw.error);
+  assert.equal(receipt(sent, "Main", "server").error, `server says: '${raw.error}'`);
+  assert.equal(outgoingReceipt(raw, { policy: "reply-only", share: [] }).error, "Not delivered.");
 });
 
 test("answers: ten to a question, the last not as a note, sixty an hour, for a day", () => {

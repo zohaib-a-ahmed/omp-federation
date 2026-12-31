@@ -37,7 +37,7 @@ test("the limits themselves are allowed", () => {
         ssh: "me@laptop.local",
         node: "/opt/homebrew/bin/node",
         helper: "C:/tools/far.mjs",
-        share: ["title", "cwd", "status"],
+        share: ["title", "cwd", "status", "topology"],
         replies: { hours: 1, perRequest: 1, perHour: 1 },
       }),
     },
@@ -88,6 +88,8 @@ test("anything unexpected makes the whole config invalid, with a reason of one l
       [withPeer({ helper: value }), /\.helper/],
     ]),
     ...["title", ["id"], ["title", "title"], [1], null].map((share) => [withPeer({ share }), /share/]),
+    [withPeer({ share: ["topology"] }), /trusted/],
+    [withPeer({ policy: "disabled", share: ["topology"] }), /trusted/],
     [withPeer({ replies: null }), /replies/],
     [withPeer({ replies: { perDay: 1 } }), /unknown key "perDay"/],
     ...[["hours", 169], ["perRequest", 101], ["perHour", 1001], ["hours", 0], ["perRequest", 1.5], ["perHour", "5"], ["hours", null]].map(

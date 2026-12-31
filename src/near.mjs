@@ -3,11 +3,13 @@
 
 import { roomDir, stateDir } from "./config.mjs";
 import { slotOf, standIn } from "./ids.mjs";
-import { answersFor, CHECK_MS, readConfig, revokeAnswers, sender, statusFile, VERSION } from "./lifecycle.mjs";
+import { answersFor, CHECK_MS, linkGuard, readConfig, revokeAnswers, sender, statusFile, VERSION } from "./lifecycle.mjs";
 import { Link } from "./link.mjs";
 import { lines, Room } from "./omp/room.mjs";
 import { clean, LIMITS } from "./rules.mjs";
 import { dialSsh } from "./ssh.mjs";
+import { takeRedial } from "./status.mjs";
+import { reportTopology } from "./topology.mjs";
 
 const RETRY_MS = [2_000, 5_000, 10_000, 30_000, 60_000];
 const PING_MS = 15_000;
@@ -20,11 +22,11 @@ class Dialler {
   #child;
   #retry;
   #tries = 0;
-  #since = 0;
-  #down = { state: "connecting", detail: "", sessions: 0, leftOut: 0 }; // the status between connections
+  #since = 0; // when it was last dialled
+  #down = { state: "connecting", detail: "", sessions: 0, shown: 0, leftOut: 0 }; // the status between connections
 
-  constructor({ name, self, peer, room, dial, dir, current, file, changed }) {
-    Object.assign(this, { name, self, peer, room, dial, dir, current, file, changed });
+  constructor({ name, self, peer, room, dial, dir, current, file, changed, topology }) {
+    Object.assign(this, { name, self, peer, room, dial, dir, current, file, changed, topology });
   }
 
   get status() {
@@ -33,6 +35,7 @@ class Dialler {
 
   connect() {
     const { name, self, peer, room } = this;
+    clearTimeout(this.#retry);
     const child = this.dial(self, peer);
     this.#child = child;
     this.#since = Date.now();
@@ -49,6 +52,7 @@ class Dialler {
       // Retry a failed state claim on redial without resetting persisted quotas.
       answers: answersFor(this.dir, name, self, peer, this.current),
       version: VERSION,
+      topology: this.topology,
       say: sender(child.stdin, mine(() => this.#drop("does not read", 0))),
       close: mine((why, waitMs) => this.#drop(why, waitMs)),
       changed: mine(() => this.changed()),
@@ -83,6 +87,25 @@ class Dialler {
     this.#drop("reconnecting", 0);
   }
 
+  /** As asked for from the dashboard: dials now, also during the wait after a refusal. */
+  reconnect(requestedAt) {
+    // A dial since the request meets it. One "since" that lies ahead says only that the clock was set back.
+    if (requestedAt < this.#since && this.#since <= Date.now()) return;
+    this.#tries = 0;
+    this.stop("reconnecting");
+    this.connect();
+  }
+
+  /** Whether the config as it is now leaves this connection, and what it permits, as it was. */
+  keeps(snapshot) {
+    return this.current(snapshot) && (this.link?.answers?.owned() ?? true);
+  }
+
+  /** The wall clock went back by `ms`. The retry timer does not follow it, so neither does the time shown. */
+  setBack(ms) {
+    if (this.#down.retryAt) this.#down.retryAt -= ms;
+  }
+
   stop(why) {
     clearTimeout(this.#retry);
     const { link } = this;
@@ -94,11 +117,12 @@ class Dialler {
 
   /** Ends the connection and dials again: after `waitMs`, or for 0 after the usual, growing pause. */
   #drop(why, waitMs) {
-    if (Date.now() - this.#since > 60_000) this.#tries = 0;
+    // Either way round: after the clock was set back, a link that was up for long counts as one.
+    if (Math.abs(Date.now() - this.#since) > 60_000) this.#tries = 0;
     const { link } = this;
     this.stop(why);
-    this.#down = { ...link.status, state: "closed", detail: why, sessions: 0, leftOut: 0 };
     const wait = waitMs || RETRY_MS[Math.min(this.#tries++, RETRY_MS.length - 1)];
+    this.#down = { ...link.status, state: "closed", detail: why, sessions: 0, shown: 0, leftOut: 0, retryAt: Date.now() + wait };
     this.#retry = setTimeout(() => this.connect(), wait);
     this.changed();
   }
@@ -106,7 +130,7 @@ class Dialler {
 
 /**
  * Dials the peers as long as there is a session here; `exit` when there is nothing left to do. A changed
- * config is taken up at once: every connection is ended and dialled anew.
+ * config is taken up at once: the connections that it touches are ended and dialled anew.
  */
 export function startNear({ configPath, expectedRoom, dial = dialSsh, log = console.log, exit = process.exit, roomOptions = {} }) {
   const leave = (why) => {
@@ -136,7 +160,7 @@ export function startNear({ configPath, expectedRoom, dial = dialSsh, log = cons
     if (ownRoom !== undefined && roomDir(config) !== ownRoom) return { off: "the configured daemon folder changed" };
     if (!config.enabled) return { off: "switched off" };
     const dialled = Object.entries(config.peers).filter(([, peer]) => peer.connect && peer.policy !== "disabled");
-    return dialled.length ? { config, current, dialled } : { off: "nothing to dial" };
+    return dialled.length ? { ...loaded, dialled } : { off: "nothing to dial" };
   };
 
   // The daemon starts us asynchronously. A config edit after open must not
@@ -157,8 +181,9 @@ export function startNear({ configPath, expectedRoom, dial = dialSsh, log = cons
   const report = () => {
     if (stopped || !seen) return;
     const states = diallers.map((d) => {
-      const { state, detail, sessions } = d.status;
-      d.file.write(d.status);
+      const status = d.status;
+      const { state, detail, sessions } = status;
+      d.file.write(status);
       return `${d.name} ${state}${detail ? `: ${detail}` : ""}${sessions ? ` (sessions: ${sessions})` : ""}`;
     });
     const line = states.join(" · ");
@@ -212,46 +237,75 @@ export function startNear({ configPath, expectedRoom, dial = dialSsh, log = cons
       receipt: (id, receipt) => diallers.some((d) => d.link?.delivered(id, receipt)),
     },
   });
-  const diallersFor = ({ config, current, dialled }) =>
-    dialled.map(
-      ([name, peer]) =>
-        new Dialler({
-          name,
-          self: config.self,
-          peer,
-          room,
-          dial,
-          dir,
-          current,
-          file: statusFile(dir, name, "near"),
-          changed: report,
-        }),
-    );
-  diallers = diallersFor(loaded);
+  const diallerFor = (name, peer) => {
+    const current = linkGuard(configPath, name, loaded);
+    return new Dialler({
+      name,
+      self: loaded.config.self,
+      peer,
+      room,
+      dial,
+      dir,
+      current,
+      file: statusFile(dir, name, "near", configPath),
+      changed: report,
+      topology: () => reportTopology(configPath, name, current, dir),
+    });
+  };
+  diallers = loaded.dialled.map(([name, peer]) => diallerFor(name, peer));
 
   const reload = () => {
-    checked = Date.now();
-    hangUp("the config changed");
     loaded = load(ownRoom);
-    if (loaded.off) return stop(loaded.off);
-    log("the config changed: dialling anew");
-    diallers = diallersFor(loaded);
+    if (loaded.off) {
+      hangUp("the config changed");
+      return stop(loaded.off);
+    }
+    // Reconcile against one snapshot. Every old child is either reused by this list or stopped.
+    const retire = new Map(diallers.map(d => [d.name, d]));
+    const anew = [];
+    const next = loaded.dialled.map(([name, peer]) => {
+      const existing = retire.get(name);
+      if (existing?.keeps(loaded)) {
+        retire.delete(name);
+        return existing;
+      }
+      const replacement = diallerFor(name, peer);
+      anew.push(replacement);
+      return replacement;
+    });
+    for (const d of retire.values()) {
+      d.stop("the config changed");
+      d.file.remove();
+    }
+    diallers = next;
+    if (anew.length) log(`the config changed: dialling ${anew.map((d) => d.name).join(", ")} anew`);
     if (seen) {
-      for (const d of diallers) d.connect();
+      for (const d of anew) d.connect();
     }
   };
 
   timer = setInterval(() => {
-    if (!loaded.current()) return reload();
     const now = Date.now();
     const gap = now - checked;
     checked = now;
-    if (room.status === "joined") joined = now;
-    else if (now - joined > JOIN_MS) return stop("no session in the room");
+    if (gap < 0) {
+      for (const d of diallers) d.setBack(CHECK_MS - gap);
+    }
     if (gap > SLEPT_MS) {
       for (const d of diallers) d.redial();
     }
+    if (!loaded.current()) reload();
+    if (stopped) return;
+    if (room.status === "joined") joined = now;
+    else if (now - joined > JOIN_MS) return stop("no session in the room");
     for (const d of diallers) d.link?.expire(now);
+    // Before the first dial there is nothing to do again, and a request stays for who does dial.
+    if (seen) {
+      for (const d of diallers) {
+        const requestedAt = takeRedial(dir, d.name, now);
+        if (requestedAt !== undefined) d.reconnect(requestedAt);
+      }
+    }
     if (Math.abs(now - pinged) >= PING_MS) { // also after the clock was set back
       pinged = now;
       for (const d of diallers) d.link?.tick(now);

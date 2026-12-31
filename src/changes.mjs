@@ -1,11 +1,11 @@
 // How an edit reaches the config file: only over the text it was made from, and never leaving a helper with
 // permissions that the edit took back.
 
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { jsonText, parseConfig, stateDir, writeJson } from "./config.mjs";
 import { pairing, revoked } from "./lifecycle.mjs";
-import { answeredPeers, dropAnswers, lockAnswers, readAnswers, withLock, writeAnswers } from "./status.mjs";
+import { answeredPeers, dropAnswers, dropLeftovers, lockAnswers, readAnswers, updateEpochs, withLock, writeAnswers } from "./status.mjs";
 
 const BUSY = "Another session is saving the federation config. Nothing was saved; try again.";
 const STALE = "The federation config changed since it was read. Nothing was saved; open /federation again.";
@@ -16,7 +16,8 @@ const STALE = "The federation config changed since it was read. Nothing was save
  *
  * A peer keeps its reply permissions while our name, its name, direction, SSH destination and policy stay.
  * Else they end, under the same lock that its helpers save under, so none saves one anew; what it was
- * answered this hour still counts, also under a new name on the same slot. A removed peer loses both.
+ * answered this hour still counts, also under a new name on the same slot. A removed peer loses both, and
+ * with them its status and any request to dial it.
  */
 export function commitConfig(configPath, expectedText, next) {
   const after = parseConfig(JSON.stringify(next));
@@ -46,8 +47,19 @@ export function commitConfig(configPath, expectedText, next) {
         if (answered.has(from)) writeAnswers(dir, name, revoked(readAnswers(dir, from), pairing(after.self, peer)));
         else drop.push(name); // removed, or a new peer under a name that an earlier one left something of
       }
-      writeJson(configPath, next);
+      const undoEpochs = updateEpochs(dir, before, after);
+      try {
+        writeJson(configPath, next, before && statSync(configPath).mtimeMs);
+      } catch (error) {
+        // Still under the configuration lock. Never undo revocations of reply permissions.
+        undoEpochs?.();
+        throw error;
+      }
       for (const name of drop) dropAnswers(dir, name);
+      // After the config: a helper that writes a status after this finds its peer gone, and removes it.
+      try {
+        dropLeftovers(dir, after.peers, after.enabled);
+      } catch {} // the config is saved by now; a helper that starts does the same
     });
   });
 }

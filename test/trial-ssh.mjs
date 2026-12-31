@@ -59,14 +59,23 @@ await import(${JSON.stringify(pathToFileURL(join(pkg, 'bin/far.mjs')).href)});
   // never allow the test receiver to fall back to the login user's daemon.
   const daemon = join(root, 'receiver-room');
   const primary = await lab.session('remote-primary', { daemon });
-  await primary.dashboard(['Add machine', 'server', true, 'laptop', 'They connect to me', 'Start messages',
-    'They see', 'Titles', 'Activity', 'Done', 'Save', true]);
+  await primary.dashboard(['Add machine', true, 'This machine', 'server', 'Peer name', 'laptop', 'They may',
+    'Titles', 'Activity', 'Save', true]);
   const saved = JSON.parse(readFileSync(lab.configPath, 'utf8'));
   assert.equal(saved.daemonDir, daemon);
   assert.equal(saved.peers.laptop.connect, false);
   assert.deepEqual(saved.peers.laptop.share, ['title', 'status']);
   const other = await lab.session('remote-other', { daemon });
   tell({ helper, primary: primary.pid, other: other.pid, slot: saved.peers.laptop.slot });
+  /** The pid of the process that serves the connection there is now; a new connection has another one. */
+  const far = () => {
+    try {
+      const status = JSON.parse(readFileSync(join(lab.agentDir, 'federation.state', 'laptop.status.json'), 'utf8'));
+      return status.role === 'far' ? status.pid : null;
+    } catch {
+      return null;
+    }
+  };
   for await (const line of createInterface({ input: process.stdin })) {
     const { op, id, text } = JSON.parse(line);
     switch (op) {
@@ -76,16 +85,28 @@ await import(${JSON.stringify(pathToFileURL(join(pkg, 'bin/far.mjs')).href)});
       case 'other': tell(await write(other, id, text)); break;
       case 'off': tell(await primary.command('/federation off')); break;
       case 'enable': tell(await primary.dashboard(['Turn on', true])); break;
+      case 'far': tell(far()); break;
       case 'disconnect': {
-        const status = JSON.parse(readFileSync(join(lab.agentDir, 'federation.state', 'laptop.status.json'), 'utf8'));
-        assert(status.role === 'far' && Number.isInteger(status.pid) && status.pid > 1);
-        writeFileSync(join(root, `drop-${status.pid}`), '');
+        const pid = far();
+        assert(Number.isInteger(pid) && pid > 1);
+        writeFileSync(join(root, `drop-${pid}`), '');
         tell(true);
         break;
       }
       default: throw Error('Unknown test operation');
     }
   }
+}
+
+/** The generation of the dialler's one running helper. */
+async function generation() {
+  const c = await control(lab.daemonDir, process.pid);
+  try {
+    const { units } = await c.ask({ op: 'list' });
+    const running = units.filter(u => u.key === unit.key && u.state === 'running');
+    assert.equal(running.length, 1);
+    return running[0].generation;
+  } finally { c.close(); }
 }
 
 async function exercise(request, info) {
@@ -132,7 +153,7 @@ async function exercise(request, info) {
     await waitFor(`answer ${text} (${result})`, () => mentioned(a.frames, text));
   };
   await reply('answer-one');
-  assert(lab.seen.some(s => s.includes('[From server') && s.includes('answer-one')));
+  assert(lab.seen.some(r => r.last.includes('[From server') && r.last.includes('answer-one')));
   console.log('PASS: native write wakes the correct session, requester-only visibility and reply scoping');
   await request('disconnect');
   await waitFor('retire disconnected peer', async () => !await roster());
@@ -142,22 +163,32 @@ async function exercise(request, info) {
   assert(!a.frames.some(f => f.type === 'message_end' && /unauthorized-sender|unsolicited|over-quota/.test(JSON.stringify(f))));
   assert(!mentioned(b.frames, 'wrong-destination'));
   console.log('PASS: SSH reconnect preserves outstanding grant and quota');
+  const before = await generation();
   const stop = await request('off');
   assert.match(stop, /off|disabled/i);
   await waitFor('receiver off', async () => !await roster());
+  // The dialler was refused and now waits ten minutes: only the machine's Reconnect ends that here.
+  const status = join(lab.agentDir, 'federation.state', 'server.status.json');
+  await waitFor('the refusal', () => /switched off/.test(JSON.parse(readFileSync(status, 'utf8')).detail), 30000);
   await request('enable');
-  await a.dashboard(['Reconnect', true]);
+  // Not connected, so it does not ask: the harness fails on a confirmation that has no step.
+  await a.dashboard(['server', 'Reconnect']);
   await waitFor('reloaded', roster, 35000);
+  const connected = await request('far');
+  await a.dashboard(['server', 'Reconnect', false]);
+  assert.equal(await request('far'), connected, 'a declined reconnect replaced the connection');
+  await a.dashboard(['server', 'Reconnect', true]);
+  await waitFor('a new connection', async () => {
+    const now = await request('far');
+    return now && now !== connected && await roster();
+  }, 35000);
+  assert.equal(await generation(), before, 'reconnect restarted the helper');
   await a.command('/federation off');
   await waitFor('dialler off', async () => !await roster());
   await a.dashboard(['Turn on', true]);
   await waitFor('dialler on', roster);
-  console.log('PASS: off at each end, dashboard reconnect and enable');
-  const c = await control(lab.daemonDir, process.pid);
-  try {
-    const units = await c.ask({ op: 'list' });
-    assert.equal(units.units.filter(u => u.key === unit.key && u.state === 'running').length, 1);
-  } finally { c.close(); }
+  console.log('PASS: off at each end, enable, and a reconnect of one machine that keeps the helper');
+  await generation(); // still one helper
   const logs = execFileSync('omp', ['ps', 'logs', 'omp-federation', '--lines', '10'], { cwd: root, env: lab.env, encoding: 'utf8', timeout: 10000 });
   assert.match(logs, /server connected/);
   console.log('PASS: two local sessions share one daemon helper; logs available through omp ps');

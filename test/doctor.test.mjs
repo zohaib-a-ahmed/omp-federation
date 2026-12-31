@@ -7,7 +7,7 @@ import { PassThrough } from "node:stream";
 import { join } from "node:path";
 import { test } from "node:test";
 import { stateDir, writeJson } from "../src/config.mjs";
-import { checkPeer, doctor, forcedCommand, helperEnv } from "../src/doctor.mjs";
+import { advise, checkPeer, doctor, forcedCommand, helperEnv } from "../src/doctor.mjs";
 import { VERSION } from "../src/lifecycle.mjs";
 import { writeStatus } from "../src/status.mjs";
 import { tempDir } from "./helpers.mjs";
@@ -82,6 +82,8 @@ test("ssh and the remote shell are explained, and no advice weakens host checkin
     ["bash: line 1: node: command not found\n", 127, /Node path/, "node"],
     ["'node' is not recognized as an internal or external command\r\n", 1, /Node path/, "node"],
     ["Error: Cannot find module '/x/far.mjs'\n    at node:internal/modules\n\nNode.js v24.0.0\n", 1, /Helper path/, "helper"],
+    ["The path cannot be traversed because it contains an untrusted mount point.", 1, /Windows blocked a junction.*Helper path.*bin\/far\.mjs/, "helper"],
+    ["Error: Cannot find module 'C:\\Users\\dev\\.omp\\plugins\\node_modules\\omp-federation\\bin\\far.mjs'\ncode: 'MODULE_NOT_FOUND'", 1, /may not follow a plugin link.*GitHub install/, "helper"],
     ["SyntaxError: Unexpected token '?'\n\nNode.js v12.0.0\n", 1, /22\.18/, "node"],
     ["something nobody foresaw\n", 1, /something nobody foresaw/],
   ]) {
@@ -91,6 +93,22 @@ test("ssh and the remote shell are explained, and no advice weakens host checkin
     assert.equal(result.pathIssue, pathIssue, stderr);
     assert.doesNotMatch(result.problem, /StrictHostKeyChecking|accept-new|ssh-keygen -R/, stderr);
   }
+});
+
+test("what a live connection said becomes the same next step, without dialling", () => {
+  const dialler = { self: "laptop", name: "desktop", target: "me@desktop" };
+  assert.match(advise("this machine is not configured there", dialler), /on desktop[\s\S]*name it laptop/);
+  assert.match(advise("has another version of the helper (2, not 1)", dialler), /restart omp on each/);
+  assert.match(advise("me@desktop: Permission denied (publickey).", dialler), /login refused[\s\S]*me@desktop/);
+  assert.match(advise("said: 'bash: node: command not found'", dialler), /Node path/);
+  assert.equal(advise("closed the connection", dialler), undefined);
+  assert.equal(advise("", dialler), undefined);
+  assert.equal(advise(undefined, dialler), undefined);
+
+  // The receiving side has no SSH destination: only the far end's own reasons mean something there.
+  const receiver = { self: "laptop", name: "desktop" };
+  assert.match(advise("calls itself 'other', not 'desktop'", receiver), /SSH destination is the right machine/);
+  assert.equal(advise("Connection timed out", receiver), undefined);
 });
 
 test("a far end that stays silent is given up on and killed", async () => {
@@ -206,12 +224,26 @@ test("a handshake is told apart from the helper's connection, and a waiting help
   writeStatus(stateDir(configPath), "desktop", { state: "closed", detail: "this machine is not configured there" });
   const waiting = await run();
   assert.equal(waiting.ok, false);
-  assert.match(waiting.text, /waits to retry after 'this machine is not configured there'; choose Reconnect/);
+  assert.match(waiting.text, /waits to retry after 'this machine is not configured there'; open desktop in \/federation and choose Reconnect/);
 
-  writeStatus(stateDir(configPath), "desktop", { state: "connected", detail: "joined", sessions: 2 });
+  writeStatus(stateDir(configPath), "desktop", { state: "connected", detail: "joined", sessions: 2, version: VERSION });
   const linked = await run();
   assert.equal(linked.ok, true, linked.text);
-  assert.doesNotMatch(linked.text, /Reconnect/);
+  assert.doesNotMatch(linked.text, /Reconnect|Restart helper/);
+
+  writeStatus(stateDir(configPath), "desktop", { state: "connected", detail: "joined", sessions: 2, version: "0.0.1" });
+  const outdated = await run();
+  assert.equal(outdated.ok, false);
+  assert.match(outdated.text, /running here is version 0\.0\.1[\s\S]*restart needed[\s\S]*Restart helper/);
+  assert.match(outdated.text, /restart omp in this session/);
+});
+
+test("Check on the receiving side warns too when neither side may start", async () => {
+  const configPath = configured({ server: { slot: 1, connect: false, policy: "reply-only" } });
+  writeStatus(stateDir(configPath), "server", { state: "connected", detail: "joined", sessions: 1, theirPolicy: "reply-only" });
+  const result = await checkOf(configPath, "server", { dial: neverDial, which: () => "/usr/bin/node" });
+  assert.equal(result.ok, false);
+  assert.match(result.text, /nobody can start/);
 });
 
 test("a dialler needs a Node here that runs the helper", async () => {

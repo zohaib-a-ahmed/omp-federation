@@ -44,6 +44,9 @@ export const cleanBody = (value) => value.toWellFormed().replace(/[^\P{Cc}\n\t]/
 export const sessionKey = (self, sessionId) =>
   createHash("sha256").update(`${self}\0${sessionId}`).digest("hex").slice(0, 16);
 
+/** The receipt's error for a message that may or may not have arrived, with what to do about it. */
+export const unconfirmed = (why) => `Unconfirmed: ${why}. It may have arrived; check before sending it again.`;
+
 /** A session as it is on the wire: `pid` and `key`, and of the rest only what is there. */
 function wireSession(pid, key, title, cwd, status, lastActivity) {
   const shownTitle = clean(title, LIMITS.title);

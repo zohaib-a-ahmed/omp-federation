@@ -1,69 +1,85 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { endpoint } from "./omp/endpoint.mjs";
 import { commitConfig } from "./changes.mjs";
-import { isName, loadConfig, roomDir, stateDir } from "./config.mjs";
-import { doctor, inspected } from "./doctor.mjs";
+import { loadConfig, roomDir, stateDir } from "./config.mjs";
+import { settings } from "./settings.mjs";
+import { network } from "./network.mjs";
+import { advise, doctor, inspected } from "./doctor.mjs";
 import { editMachine } from "./draft.mjs";
-import { VERSION } from "./lifecycle.mjs";
-import { clean, LIMITS } from "./rules.mjs";
-import { readStatus } from "./status.mjs";
+import { pairing, VERSION } from "./lifecycle.mjs";
+import { pendingRedial, readAnswers, readStatus, requestRedial, snapshot } from "./status.mjs";
+import { clock, describePeer } from "./view.mjs";
 
 const ADD = "Add machine";
+const NETWORK = "Network";
 const ON = "Turn on";
 const OFF = "Turn off";
 const REFRESH = "Refresh";
-const RECONNECT = "Reconnect";
+const RESTART = "Restart helper";
 const MAY = { trusted: "start messages", "reply-only": "only answer", disabled: "paused" };
-const dials = peer => peer.connect && peer.policy !== "disabled";
+const POLL_MS = 250;
+const TAKE_POLLS = 8_000 / POLL_MS; // the helper looks every 5 s
+const SETTLE_POLLS = 12_000 / POLL_MS;
 
 // Edit the original object, not the default-expanded view used by the helpers.
 const original = loaded => JSON.parse(loaded.text.replace(/^\uFEFF/, ""));
 
-function peerRow(name, peer, status, enabled) {
-  const active = enabled && peer.policy !== "disabled";
-  const state = !enabled ? "off" : !active ? "paused" : status?.state ?? "not connected";
-  const count = state === "connected" ? status.sessions : 0;
-  const parts = [state, `${count} session${count === 1 ? "" : "s"}`, MAY[peer.policy]];
-  if (active && status) {
-    if (status.leftOut) parts.push(`${status.leftOut} omitted`);
-    if (status.detail && status.detail !== "joined") parts.push(clean(status.detail, LIMITS.error));
-    if (status.state === "closed" && peer.connect) parts.push("waiting to retry; use Reconnect");
-    if (status.version !== VERSION) parts.push("version changed; restart omp, then Reconnect");
-    if (peer.policy === "reply-only" && status.theirPolicy === "reply-only") parts.push("neither can initiate");
-  }
-  return { label: name, description: parts.join(" · ") };
+function unchanged(ops, loaded) {
+  if (loadConfig(ops.configPath)?.text !== loaded.text) throw Error("Configuration changed; reopen the dashboard.");
 }
 
-async function home(ui, loaded, dir, focus) {
+function describe({ config }, dir, name, now, row) {
+  const peer = config.peers[name];
+  const { status, last } = row ?? snapshot(dir, name, now);
+  const answers = !row && config.enabled && peer.policy === "reply-only" ? readAnswers(dir, name) : undefined;
+  return describePeer({
+    name,
+    self: config.self,
+    enabled: config.enabled,
+    peer,
+    status,
+    last,
+    summaryOnly: !!row,
+    answers: answers && answers.pairing === pairing(config.self, peer) ? answers : undefined,
+    advice: !row && status?.detail
+      ? advise(status.detail, { self: config.self, name, target: peer.connect ? peer.ssh : undefined })
+      : undefined,
+    version: VERSION,
+    now,
+  });
+}
+
+async function home(ctx, loaded, dir, focus, unanswered) {
   const config = loaded?.config;
   const rows = [];
+  const now = Date.now();
+  let needsRestart = unanswered;
   if (config) {
-    const now = Date.now();
-    for (const [name, peer] of Object.entries(config.peers)) {
-      rows.push(peerRow(name, peer, readStatus(dir, name, now), config.enabled));
+    for (const name of Object.keys(config.peers)) {
+      const row = snapshot(dir, name, now);
+      if (row.status?.role === "near" && row.status.version !== VERSION) needsRestart = true;
+      const { summary, compact } = describe(loaded, dir, name, now, row);
+      rows.push({ group: "Machines", label: name, value: compact, hint: `${name}: ${summary}` });
     }
   }
-  rows.push(config ? { label: ADD } : { label: ADD, description: "Name this machine and pair it" });
+  rows.push({ group: "Machines", label: ADD, hint: "Set up a peer. Nothing connects until you save." });
   if (config) {
-    rows.push({ label: config.enabled ? OFF : ON, description: "Every session in this daemon, across projects" });
-    rows.push({ label: REFRESH });
-    if (config.enabled && Object.values(config.peers).some(dials)) rows.push({ label: RECONNECT });
+    if (ctx.mode !== "tui") rows.push({ group: "Manage", label: NETWORK, hint: "See who opens SSH and which links are up." });
+    rows.push({ group: "Manage", label: REFRESH, hint: "Read the latest connection status without dialling." });
+    if (config.enabled && needsRestart) {
+      rows.push({ group: "Manage", label: RESTART, hint: "Restarts every connection this machine dials." });
+    }
+    rows.push({ group: "Manage", label: config.enabled ? OFF : ON, hint: "Applies to every session in this daemon, across projects." });
   }
   const summary = config ? `${config.self} · ${config.enabled ? "on" : "off"}` : "Not set up";
-  return ui.select(`Federation · ${summary} · Snapshot`, rows, {
-    initialIndex: Math.max(0, rows.findIndex(row => row.label === focus)),
-    helpText: "Enter to open · Esc to close",
+  return settings(ctx, {
+    title: () => ctx.mode === "tui" ? `Federation · ${summary}` : `Federation · ${summary} · snapshot ${clock(now)}`,
+    page: `Overview · snapshot ${clock(now)}`, nextPage: config && NETWORK, rows: () => rows, focus,
   });
 }
 
 async function firstDraft(ui, sessionDir) {
-  let self;
-  do {
-    self = (await ui.input("This machine’s name", "for example: laptop"))?.trim();
-    if (self === undefined) return;
-    if (isName(self)) break;
-    ui.notify("Use 1–32 lowercase letters, digits or hyphens. Start with a letter or digit and avoid reserved names.", "warning");
-  } while (true);
-  const config = { version: 1, enabled: true, self, peers: {} };
+  const config = { version: 1, enabled: true, self: "", peers: {} };
   if (sessionDir && endpoint(sessionDir) !== endpoint(roomDir(config))) {
     const approved = await ui.confirm("Use this nonstandard daemon folder?",
       `${sessionDir}\nA project can influence this path. Only accept a folder you trust. All sessions in that room participate.`, { initialIndex: 1 });
@@ -81,10 +97,70 @@ async function restart(ui, ops, success) {
     ui.notify(`Could not restart the helper: ${error.message}. Check the connection from the machine row.`, "warning");
     return;
   }
-  if (success) {
-    const helper = await inspected(ops.inspect);
-    ui.notify(helper.ok ? success : `Federation is on, but ${helper.text}`, helper.ok ? "info" : "warning");
+  const helper = await inspected(ops.inspect);
+  ui.notify(helper.ok ? success : `Federation is on, but ${helper.text}`, helper.ok ? "info" : "warning");
+}
+
+/** Finds or starts the helper; a running one takes up a saved change by itself. */
+async function ensure(ui, ops) {
+  try {
+    await ops.ensure();
+  } catch (error) {
+    ui.notify(`Could not start the helper: ${error.message}. Check the connection from the machine row.`, "warning");
   }
+}
+
+/** The whole helper anew, on a yes. */
+async function restartHelper(ui, ops, loaded, why) {
+  const message = `${why}\nEvery connection this machine dials restarts; a delivery in progress may become unconfirmed.`;
+  if (await ui.confirm(`${RESTART}?`, message, { initialIndex: 1 }) !== true) return false;
+  unchanged(ops, loaded);
+  await restart(ui, ops, "Helper restarted. If versions still differ, restart omp in this session.");
+  return true;
+}
+
+/**
+ * Has the running helper dial `name` anew and tells what came of it, in bounded time. Resolves to true when
+ * no helper took the request.
+ */
+async function reconnectPeer(ui, ops, loaded, name) {
+  const dir = stateDir(ops.configPath);
+  const wait = ops.wait ?? sleep;
+  unchanged(ops, loaded);
+  // A different version may be a newer helper and an old session. Try one link first.
+  const before = readStatus(dir, name, Date.now());
+  if (before?.state === "connected" && before.role !== "far") {
+    const message = "Only this connection restarts.\nA delivery in progress may become unconfirmed.";
+    if (await ui.confirm(`Reconnect ${name}?`, message, { initialIndex: 1 }) !== true) return false;
+    unchanged(ops, loaded);
+  }
+  const asked = Date.now();
+  requestRedial(dir, name);
+  ui.notify(`Reconnecting ${name}…`, "info");
+  await ensure(ui, ops);
+  for (let polls = 0; pendingRedial(dir, name); polls++) {
+    if (polls === TAKE_POLLS) {
+      const helper = await inspected(ops.inspect);
+      return !await restartHelper(ui, ops, loaded, `No helper took the request within 8 s. ${helper.text}`);
+    }
+    await wait(POLL_MS);
+    unchanged(ops, loaded);
+  }
+  // Taking the request is no connection: wait for what the helper writes about the new dial.
+  let settled = false;
+  let status;
+  for (let polls = 0; polls < SETTLE_POLLS && !settled; polls++) {
+    await wait(POLL_MS);
+    unchanged(ops, loaded);
+    status = readStatus(dir, name, Date.now());
+    settled = status?.at >= asked && status.role !== "far" && status.state !== "connecting";
+  }
+  if (!settled) {
+    ui.notify(`${name}: the helper took the request, but there is no result after 12 s. See Status.`, "warning");
+    return false;
+  }
+  ui.notify(`${name}: ${describe(loaded, dir, name, Date.now()).summary}`, status.state === "connected" ? "info" : "warning");
+  return false;
 }
 
 async function turnOff(ui, ops) {
@@ -104,11 +180,24 @@ async function dashboard(ctx, ops) {
   const { ui } = ctx;
   const dir = stateDir(ops.configPath);
   const issues = new Map();
+  const map = { open: false, shared: false };
   let focus;
+  let unanswered = false; // whether a request to reconnect found no helper
   for (;;) {
     const loaded = loadConfig(ops.configPath);
-    const selected = await home(ui, loaded, dir, focus);
-    if (selected == null) return;
+    if (!loaded) map.open = false;
+    const selected = map.open
+      ? await network(ctx, loaded.config, dir, map, focus)
+      : await home(ctx, loaded, dir, focus, unanswered);
+    if (selected === NETWORK) {
+      map.open = true;
+      continue;
+    }
+    if (selected == null) {
+      if (!map.open) return;
+      map.open = false;
+      continue;
+    }
     if (selected === REFRESH) continue;
     focus = selected;
     if (selected === OFF) {
@@ -116,13 +205,8 @@ async function dashboard(ctx, ops) {
       focus = ON;
       continue;
     }
-    const reconnect = async () => {
-      if (await ui.confirm("Reconnect all outgoing links?", "Messages in flight may have been delivered without confirmation.", { initialIndex: 1 }) !== true) return;
-      if (loadConfig(ops.configPath)?.text !== loaded?.text) throw Error("Configuration changed; reopen the dashboard.");
-      await restart(ui, ops, "Reconnecting. Use Refresh to see the result.");
-    };
-    if (selected === RECONNECT) {
-      await reconnect();
+    if (selected === RESTART) {
+      if (await restartHelper(ui, ops, loaded, "Restarts the helper of this machine.")) unanswered = false;
       continue;
     }
     if (selected === ON) {
@@ -134,7 +218,7 @@ async function dashboard(ctx, ops) {
         { initialIndex: 1 }) !== true) continue;
       next.enabled = true;
       commitConfig(ops.configPath, loaded.text, next);
-      await restart(ui, ops, "Federation on. If a dialler is waiting to retry, use Reconnect there.");
+      await restart(ui, ops, "Federation on. If another machine dials this one and waits to retry, choose Reconnect there.");
       focus = OFF;
       continue;
     }
@@ -149,26 +233,45 @@ async function dashboard(ctx, ops) {
       else issues.delete(peerName);
       return result;
     };
-    const draft = await editMachine(ctx, { config, name, pathIssue: issues.get(name), check: () => check(name), reconnect });
+    const reconnect = async () => {
+      unanswered = await reconnectPeer(ui, ops, loaded, name);
+    };
+    const status = name === undefined ? undefined : () => describe(loaded, dir, name, Date.now());
+    const details = async () => {
+      if (loadConfig(ops.configPath)?.text !== loaded.text) {
+        return "Settings changed in another session. Return to the machine list and reopen this entry.";
+      }
+      const view = status();
+      if (!view.needsInspection) return view.text;
+      const helper = await inspected(ops.inspect);
+      return `${view.text}\nLocal helper: ${helper.text}`;
+    };
+    const draft = await editMachine(ctx, { config, name, pathIssue: issues.get(name), check: () => check(name), reconnect, status, details });
     if (!draft) continue;
     if (name !== undefined && name !== draft.name) delete config.peers[name];
-    if (draft.action === "save") config.peers[draft.name] = draft.peer;
+    if (draft.action === "save") {
+      if (!loaded) config.self = draft.self;
+      config.peers[draft.name] = draft.peer;
+    }
     commitConfig(ops.configPath, loaded?.text, config);
     issues.delete(name);
-    await restart(ui, ops);
+    await ensure(ui, ops);
     if (draft.action === "remove") {
       focus = ADD;
       ui.notify(`Removed ${name}. Incoming links close within 5 seconds.`, "info");
       continue;
     }
     focus = draft.name;
+    if (map.open) map.selected = focus;
     if (!config.enabled || draft.peer.policy === "disabled") {
       ui.notify(`Saved ${focus}. ${config.enabled ? "Paused. Incoming links close within 5 seconds." : "Federation is off."}`, "info");
     } else if (draft.peer.connect) {
       const result = await check(focus, true);
-      ui.notify(result.text, result.ok ? "info" : "warning");
+      if (ctx.mode === "tui" && !result.ok) await ui.select(`Saved ${focus} · Check\n${result.text}`, ["Back"]);
+      else ui.notify(result.text, result.ok ? "info" : "warning");
+      await ensure(ui, ops); // a helper that was on its way out during the first call is gone by now
     } else {
-      ui.notify(`Saved ${focus}. On ${focus}, add ${config.self} and choose “I connect to them”. If already paired, use Reconnect there.`, "info");
+      ui.notify(`Saved ${focus}. On ${focus}, add ${config.self} and choose “I connect to them”. If already paired, open ${config.self} there and choose Reconnect.`, "info");
     }
   }
 }

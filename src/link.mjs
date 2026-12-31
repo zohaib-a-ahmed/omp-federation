@@ -3,6 +3,7 @@
 //
 // Messages, one JSON object per line: hello, roster, send, receipt, ping, pong, bye. Pids on the wire are the
 // machines' real ones; stand-in numbers exist only here, from the peer's slot in our own config.
+// Where both ends ask for it in their hello, a ping or pong also carries `topology` (topology.mjs).
 
 import { randomUUID } from "node:crypto";
 import { standIn } from "./ids.mjs";
@@ -17,13 +18,21 @@ import {
   outgoingReceipt,
   receipt,
   state,
+  unconfirmed,
 } from "./rules.mjs";
+import { STALE_MS } from "./status.mjs";
+import { sanitizeTopology, sharesTopology } from "./topology.mjs";
 
 export const LINK = 1; // the protocol number of the lines between two machines
 
 const REFUSED_MS = 600_000; // for a far end that misbehaves or says it won't talk; 0 means the usual retry
 const DEAD_MS = 40_000;
-const PENDING_MS = 35_000; // how long a receipt is waited for
+// omp gives up on a receipt after 40 s. A session here that waits for one is answered at the first check past
+// ANSWER_MS, which with a check every 5 s is by 35.
+const ANSWER_MS = 30_000;
+const PENDING_MS = 40_000; // how long omp's receipt is waited for, to be passed on
+// The least between two topology reports: under the 15 s of the pings, and no flood of them reads the disk.
+const REPORT_MS = 10_000;
 // `answers` writes itself down on every change. When that fails the link closes: nothing may pass on a
 // permission or a count that a new process would not know of.
 const UNSAVED = "cannot save the reply permissions";
@@ -35,6 +44,9 @@ export class Link {
   #detail = "";
   #leftOut = { here: 0, there: 0 };
   #theirPolicy;
+  #theirTopology = false; // whether the far end asks for topology, as one that trusts us
+  #topology; // { rows, at }: what the far end last reported of its links
+  #reported = 0; // when we last reported ours
   #greeted = false; // whether the far end has said a `hello` we accept
   #dead = false; // after `close` or `end` nothing is read or said
   #heard = Date.now();
@@ -45,30 +57,38 @@ export class Link {
   #up = new Map(); // wire id -> message from here that waits for the far end's receipt
   #down = new Map(); // id given to omp -> message from there that waits for omp's receipt
 
-  /** `name` is the peer's key in our config and `peer` its entry; `answers` only for a reply-only peer. */
-  constructor({ self, name, peer, room, say, close, changed, answers, version }) {
-    Object.assign(this, { self, name, peer, room, say, close, changed, answers, version });
+  /**
+   * `name` is the peer's key in our config and `peer` its entry; `answers` only for a reply-only peer.
+   * `topology` gives what the peer may be told of our links now; needed where its entry shares that.
+   */
+  constructor({ self, name, peer, room, say, close, changed, answers, version, topology }) {
+    Object.assign(this, { self, name, peer, room, say, close, changed, answers, version, topology });
   }
 
   get status() {
+    const heard = this.#topology;
+    const fresh = heard && this.#state === "connected" && Math.abs(Date.now() - heard.at) <= STALE_MS;
     return {
       state: this.#state,
       detail: this.#detail,
       sessions: this.sessions.size,
       leftOut: this.#leftOut.here + this.#leftOut.there,
+      shown: this.#listed.size, // sessions of this machine that the far end is shown
       theirPolicy: this.#theirPolicy,
+      ...(fresh ? { topology: heard.rows, topologyAt: heard.at } : {}),
     };
   }
 
   open(check = false) {
     this.#heard = Date.now();
+    if (check) this.topology = undefined;
     this.#say({
       t: "hello",
       link: LINK,
       name: this.self,
       version: this.version,
       policy: this.peer.policy,
-      ...(check ? { check: true } : {}),
+      ...(check ? { check: true } : sharesTopology(this.peer) ? { topology: true } : {}),
     });
   }
 
@@ -76,7 +96,7 @@ export class Link {
   line(value, size, readable = true) {
     if (this.#dead) return;
     const now = Date.now();
-    if (now - this.#heard > DEAD_MS) return this.#fail("no answer", 0); // this machine slept: what comes now is old
+    if (Math.abs(now - this.#heard) > DEAD_MS) return this.#fail("no answer", 0); // this machine slept: what comes now is old
     // Before `hello` a login script's chatter must not keep a silent far end alive.
     if (readable || this.#greeted) this.#heard = now;
     if (!this.charge(size + 1_000)) return;
@@ -145,7 +165,7 @@ export class Link {
     const pending = this.#down.get(id);
     if (!pending) return false;
     this.#down.delete(id);
-    this.#receiptToThere(pending, this.#replaced(pending.here) ? { error: "Unconfirmed: that session was replaced." } : raw);
+    this.#receiptToThere(pending, this.#replaced(pending.here) ? { error: unconfirmed("that session was replaced") } : raw);
     return true;
   }
 
@@ -162,17 +182,21 @@ export class Link {
   }
 
   tick() {
-    if (this.#greeted) this.#say({ t: "ping" });
+    if (this.#greeted) this.#say({ t: "ping", ...this.#report() });
   }
 
-  /** Drops a far end that has said nothing for too long, and what has waited too long for a receipt. */
+  /** Drops a far end that has said nothing for too long, and answers what has waited too long for a receipt. */
   expire(now) {
     if (this.#dead) return;
-    if (now - this.#heard > DEAD_MS) return this.#fail("no answer", 0);
-    for (const waiting of [this.#up, this.#down]) {
-      for (const [id, pending] of waiting) {
-        if (now - pending.at > PENDING_MS) waiting.delete(id);
-      }
+    if (Math.abs(now - this.#heard) > DEAD_MS) return this.#fail("no answer", 0);
+    for (const [id, pending] of this.#up) {
+      // Either way round: a clock that was set back must not hold the answer past omp's limit.
+      if (Math.abs(now - pending.at) <= ANSWER_MS) continue;
+      this.#up.delete(id); // a receipt that still comes is for nobody
+      this.#giveUp(pending, `no receipt came from ${this.name} in time`);
+    }
+    for (const [id, pending] of this.#down) {
+      if (Math.abs(now - pending.at) > PENDING_MS) this.#down.delete(id);
     }
     this.sync(); // a permission that ran out takes its session off the list
   }
@@ -181,10 +205,11 @@ export class Link {
   end(why) {
     this.#dead = true;
     clearTimeout(this.#syncing);
-    for (const pid of this.sessions.keys()) this.#retire(pid, `Unconfirmed: the connection to ${this.name} was lost.`);
+    for (const pid of this.sessions.keys()) this.#retire(pid, `the connection to ${this.name} was lost`);
     this.sessions = new Map();
     this.#up.clear();
     this.#down.clear();
+    this.#listed = new Set();
     this.#state = "closed";
     this.#detail = why;
     this.changed();
@@ -218,7 +243,10 @@ export class Link {
     if (!this.#greeted) return this.#fail("has another version of the helper", REFUSED_MS);
     switch (value.t) {
       case "ping":
-        return this.#say({ t: "pong" });
+        this.#hear(value);
+        return this.#say({ t: "pong", ...this.#report() });
+      case "pong":
+        return this.#hear(value);
       case "roster":
         // Costs more than its length: each one can make stand-ins join and leave the room.
         return this.charge(40_000) && this.#roster(value);
@@ -241,12 +269,35 @@ export class Link {
     if (!POLICIES.has(hello.policy)) return this.#fail("sent an unknown policy", REFUSED_MS);
     if (hello.policy === "disabled") return this.#fail("has this machine disabled", REFUSED_MS);
     this.#theirPolicy = hello.policy;
+    this.#theirTopology = hello.topology === true && hello.policy === "trusted" && hello.check !== true;
+    if (!this.#theirTopology) this.#topology = undefined;
     if (this.#greeted) return;
     this.#greeted = true;
     this.#state = "connected";
     this.#detail = "";
     this.changed();
     this.sync(); // what there is to show
+  }
+
+  /** Whether both ends asked for topology on this link. */
+  #mapped() {
+    return this.#greeted && this.#theirTopology && this.topology && sharesTopology(this.peer);
+  }
+
+  /** What goes with a ping or pong: `{ topology }`, null for none, or nothing when it is not due. */
+  #report() {
+    if (!this.#mapped()) return;
+    const now = Date.now();
+    if (Math.abs(now - this.#reported) < REPORT_MS) return; // either way round, for a clock that was set back
+    this.#reported = now;
+    return { topology: this.topology() ?? null };
+  }
+
+  /** The far end's report on a ping or pong; anything but a report takes back the one before. */
+  #hear({ topology }) {
+    if (topology === undefined || !this.#mapped()) return;
+    const rows = sanitizeTopology(topology, this.self, this.name);
+    this.#topology = rows && { rows, at: Date.now() };
   }
 
   #roster({ room, sessions }) {
@@ -259,9 +310,9 @@ export class Link {
     }
     for (const [pid, old] of this.sessions) {
       const listed = next.get(pid);
-      if (!listed) this.#retire(pid, `Unconfirmed: that session left the list of ${this.name}.`);
+      if (!listed) this.#retire(pid, `that session left the list of ${this.name}`);
       // The stand-in stays and only shows the new session; what went to or came from the old one is over.
-      else if (listed.key !== old.key) this.#abandon(pid, `Unconfirmed: that session on ${this.name} was replaced.`);
+      else if (listed.key !== old.key) this.#abandon(pid, `that session on ${this.name} was replaced`);
     }
     this.sessions = next;
     this.#leftOut.there = leftOut;
@@ -275,13 +326,19 @@ export class Link {
     for (const session of this.sessions.values()) this.room.show(standIn(this.peer.slot, session.pid), state(this.name, session));
   }
 
+  /** Tells a session here that its message may or may not have arrived; not one that took its place. */
+  #giveUp({ from, as, id, to }, why) {
+    if (this.#replaced(from)) return;
+    void this.room.answer(as, id, { to, outcome: "failed", error: unconfirmed(why) });
+  }
+
   /** Answers what waits for the stand-in of `pid`, and forgets what that session sent. */
-  #abandon(pid, error) {
+  #abandon(pid, why) {
     const as = standIn(this.peer.slot, pid);
     for (const [id, pending] of this.#up) {
       if (pending.as !== as) continue;
       this.#up.delete(id);
-      void this.room.answer(as, pending.id, { to: pending.to, outcome: "failed", error });
+      this.#giveUp(pending, why);
     }
     for (const [id, pending] of this.#down) {
       if (pending.senderPid === pid) this.#down.delete(id);
@@ -292,8 +349,8 @@ export class Link {
    * Takes the stand-in for a session there out of the room. What still waits for it is answered first: a
    * stand-in that has left cannot, and omp would say "Instance left" of a message that may have arrived.
    */
-  #retire(pid, error) {
-    this.#abandon(pid, error);
+  #retire(pid, why) {
+    this.#abandon(pid, why);
     this.room.hide(standIn(this.peer.slot, pid));
   }
 
@@ -387,13 +444,14 @@ export class Link {
     for (const [id, pending] of this.#down) {
       if (!this.#replaced(pending.here)) continue;
       this.#down.delete(id);
-      this.#receiptToThere(pending, { error: "Unconfirmed: that session was replaced." });
+      this.#receiptToThere(pending, { error: unconfirmed("that session was replaced") });
     }
 
     here ??= this.#here();
     // A machine that may only answer is shown no more than who wrote to it.
     const askers = this.answers?.askers(here, this.sessions, Date.now());
     const sessions = this.#listing(here, askers);
+    const shown = this.#listed.size;
     this.#listed = new Set(sessions.map((s) => s.pid));
     const leftOut = (askers ? askers.size : this.room.sessions.size) - sessions.length;
     const status = this.room.status || "absent";
@@ -405,7 +463,7 @@ export class Link {
       this.#told = text;
       this.#say(roster);
     }
-    if (leftOut !== this.#leftOut.here) {
+    if (leftOut !== this.#leftOut.here || sessions.length !== shown) {
       this.#leftOut.here = leftOut;
       this.changed();
     }

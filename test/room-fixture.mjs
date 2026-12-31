@@ -3,11 +3,12 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { commitConfig } from "../src/changes.mjs";
 import { stateDir, writeJson } from "../src/config.mjs";
 import { FIRST_STAND_IN } from "../src/ids.mjs";
 import { control } from "../src/omp/room.mjs";
@@ -104,11 +105,19 @@ export function laboratory() {
     return { name, home, dir, env, child, anchor, configPath: join(agentDir, "federation.json") };
   }
 
+  const configOf = (there, peers, enabled) => ({ version: 1, enabled, self: there.name, daemonDir: there.dir, peers });
+
   /** Writes a config for `there`, by default the one its helpers read. Refuses a room outside this run. */
   function writeConfig(there, peers, { enabled = true, file = there.configPath } = {}) {
     assert.ok(there.dir.startsWith(root + sep) && file.startsWith(root + sep), "a config of this run only");
-    writeJson(file, { version: 1, enabled, self: there.name, daemonDir: there.dir, peers });
+    writeJson(file, configOf(there, peers, enabled));
     return file;
+  }
+
+  /** Saves over the config of `there` as the dashboard does, which takes permissions away with it. */
+  function saveConfig(there, peers) {
+    assert.ok(there.dir.startsWith(root + sep), "a config of this run only");
+    commitConfig(there.configPath, readFileSync(there.configPath, "utf8"), configOf(there, peers, true));
   }
 
   /** A member of the room that behaves like an omp session: it answers every delivery with "injected". */
@@ -207,5 +216,5 @@ export function laboratory() {
     rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
   }
 
-  return { root, room, writeConfig, session, far, dialer, status, wires, track, killNow, close };
+  return { root, room, writeConfig, saveConfig, session, far, dialer, status, wires, track, killNow, close };
 }

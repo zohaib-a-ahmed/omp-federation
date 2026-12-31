@@ -1,14 +1,19 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
+  dropLeftovers,
   lockAnswers,
+  pendingRedial,
   readAnswers,
+  readLast,
   readStatus,
   removeAnswers,
   removeStatus,
+  requestRedial,
+  takeRedial,
   writeAnswers,
   writeStatus,
 } from "../src/status.mjs";
@@ -61,6 +66,63 @@ test("a helper removes its own status and not its successor's", () => {
   writeStatus(dir, "server", { at });
   removeStatus(dir, "server");
   assert.deepEqual(readdirSync(dir), []);
+});
+
+test("of an ended link that was up, only when that was stays, and it reads as no status", () => {
+  const dir = folder();
+  writeStatus(dir, "server", { at, state: "closed", detail: "no answer", lastConnected: at - 1_000 });
+  removeStatus(dir, "server");
+  assert.equal(readStatus(dir, "server", Date.now()), undefined);
+  assert.equal(readLast(dir, "server"), at - 1_000, "however old");
+  const left = JSON.parse(readFileSync(join(dir, "server.status.json"), "utf8"));
+  assert.deepEqual(Object.keys(left).sort(), ["at", "ended", "lastConnected", "pid"]);
+});
+
+test("a request to dial anew is taken once, and only while it is at most 30 s old", () => {
+  const dir = folder();
+  assert.equal(pendingRedial(dir, "server"), false);
+  assert.equal(takeRedial(dir, "server", Date.now()), undefined);
+  const before = Date.now();
+  requestRedial(dir, "server");
+  assert.equal(pendingRedial(dir, "server"), true);
+  assert.ok(takeRedial(dir, "server", Date.now()) >= before);
+  assert.equal(pendingRedial(dir, "server"), false);
+  assert.equal(takeRedial(dir, "server", Date.now()), undefined);
+
+  const file = join(dir, "server.redial.json");
+  for (const [age, taken] of [[30_000, at - 30_000], [30_001, undefined], [-30_001, undefined]]) {
+    writeFileSync(file, JSON.stringify({ at: at - age }));
+    assert.equal(takeRedial(dir, "server", at), taken, `${age}`);
+    assert.equal(pendingRedial(dir, "server"), false, `${age}`);
+  }
+  writeFileSync(file, "{");
+  assert.equal(takeRedial(dir, "server", at), undefined);
+  assert.deepEqual(readdirSync(dir), []);
+});
+
+test("status and requests of names that are not configured are removed, their answers are not", () => {
+  const dir = folder();
+  for (const name of ["server", "laptop"]) {
+    writeStatus(dir, name, { at });
+    requestRedial(dir, name);
+  }
+  writeAnswers(dir, "laptop", []);
+  dropLeftovers(dir, { server: { connect: true } });
+  assert.deepEqual(readdirSync(dir).sort(), ["laptop.answers.json", "server.redial.json", "server.status.json"]);
+});
+
+test("cleanup sweeps abandoned takes but not a live taker's file or another pending dial", () => {
+  const dir = folder();
+  requestRedial(dir, "server");
+  const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+  const taken = pid => join(dir, `server.redial.json.${pid}.taken`);
+  for (const pid of [dead, process.pid]) writeFileSync(taken(pid), "{}");
+  dropLeftovers(dir, { server: { connect: true } });
+  assert(!existsSync(taken(dead)));
+  assert(existsSync(taken(process.pid)));
+  assert(pendingRedial(dir, "server"));
+  dropLeftovers(dir, { server: { connect: false } });
+  assert(!pendingRedial(dir, "server"));
 });
 
 test("answers are kept per peer, apart from the status, and replaced whole", () => {
@@ -118,6 +180,10 @@ test("only a peer's name makes a file, so none lands outside the folder", () => 
     assert.throws(() => removeStatus(dir, name), /Not a peer/, `${name}`);
     assert.throws(() => removeAnswers(dir, name), /Not a peer/, `${name}`);
     assert.throws(() => lockAnswers(dir, name, () => {}), /Not a peer/, `${name}`);
+    assert.throws(() => requestRedial(dir, name), /Not a peer/, `${name}`);
+    assert.equal(pendingRedial(dir, name), false, `${name}`);
+    assert.equal(takeRedial(dir, name, at), undefined, `${name}`);
+    assert.equal(readLast(dir, name), undefined, `${name}`);
   }
   assert.equal(existsSync(dir), false);
 });

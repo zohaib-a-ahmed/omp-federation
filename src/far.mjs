@@ -3,11 +3,21 @@
 
 import { roomDir, stateDir } from "./config.mjs";
 import { standIn } from "./ids.mjs";
-import { answersFor, CHECK_MS, readConfig, revokeAfterChange, revokeAnswers, sender, statusFile, VERSION } from "./lifecycle.mjs";
+import {
+  answersFor,
+  CHECK_MS,
+  linkGuard,
+  readConfig,
+  revokeAnswers,
+  sender,
+  statusFile,
+  VERSION,
+} from "./lifecycle.mjs";
 import { Link, LINK } from "./link.mjs";
 import { lines, Room } from "./omp/room.mjs";
 import { LIMITS } from "./rules.mjs";
 import { readStatus } from "./status.mjs";
+import { reportTopology } from "./topology.mjs";
 
 const HELLO_MS = 40_000;
 
@@ -70,7 +80,7 @@ export function startFar({
     bye("nothing is set up there");
     return handle;
   }
-  const { config, current } = loaded;
+  const { config } = loaded;
   const peer = config.peers[name];
   const refusal = !config.enabled
     ? "switched off there"
@@ -82,10 +92,24 @@ export function startFar({
           ? "connect is on at both ends; turn it off on one"
           : undefined;
   if (refusal) {
-    revokeAnswers(config, dir, current);
+    revokeAnswers(config, dir, loaded.current);
     bye(refusal);
     return handle;
   }
+
+  const guard = linkGuard(configPath, name, loaded);
+  // Keep the config and the freshness check that belongs to it together, even before hello.
+  const refresh = () => {
+    if (loaded.current()) return true;
+    try {
+      loaded = readConfig(configPath);
+    } catch {
+      return false;
+    }
+    if (!loaded) return false;
+    if (link) revokeAnswers(loaded.config, dir, loaded.current);
+    return guard(loaded) && (!link?.answers || link.answers.owned());
+  };
 
   const report = () => {
     if (!done && file) file.write(link.status);
@@ -127,7 +151,7 @@ export function startFar({
     if (value.link !== LINK) return bye("has another version of the helper");
     if (value.name !== name) return bye(`expected the name '${name}'`);
     clearTimeout(patience);
-    if (!current()) return bye("the config changed there", true); // while the hello was awaited
+    if (!refresh()) return bye("the config changed there", true); // while the hello was awaited
     const options = { self: config.self, name, peer, room, say, close, changed: report, version: VERSION };
     // A check looks no further than the hello: nothing here is joined, read or written.
     if (value.check === true) {
@@ -135,9 +159,13 @@ export function startFar({
       return finish("checked");
     }
     // Only now are the permissions read: whoever sends no valid hello gets no hold on them.
-    revokeAnswers(config, dir, current);
-    file = statusFile(dir, name, "far");
-    link = new Link({ ...options, answers: answersFor(dir, name, config.self, peer, current) });
+    revokeAnswers(loaded.config, dir, loaded.current);
+    file = statusFile(dir, name, "far", configPath);
+    link = new Link({
+      ...options,
+      answers: answersFor(dir, name, config.self, peer, guard),
+      topology: () => reportTopology(configPath, name, guard, dir),
+    });
     link.charge(skipped);
     link.open();
     link.line(value, size, readable);
@@ -147,11 +175,7 @@ export function startFar({
 
   patience = setTimeout(() => finish("no hello"), HELLO_MS);
   watch = setInterval(() => {
-    if (!current()) {
-      bye("the config changed there", true);
-      revokeAfterChange(configPath, dir);
-      return;
-    }
+    if (!refresh()) return bye("the config changed there", true);
     link?.expire(Date.now());
     report();
   }, CHECK_MS);

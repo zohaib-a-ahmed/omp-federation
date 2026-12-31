@@ -1,12 +1,12 @@
 // Check of the linked package in real omp RPC sessions, with an isolated home, daemon and model. No ssh login
-// and no connection: the only dialled name cannot resolve, and the receiving end is started here by hand.
+// and no connection: the only dialled name cannot resolve, and the receiving ends are started here by hand.
 //   node test/verify-session.mjs [ABSOLUTE_PATH_OF_UNPACKED_PACKAGE]
 // Exit 0 = green. Needs omp, node and ssh. Run it after an omp update.
 
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -25,6 +25,7 @@ const { version } = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8'));
 
 const UNRESOLVABLE = 'federation-test.invalid'; // reserved name: ssh can reach nobody
 const REMOTE = { pid: 4242, key: '0123456789abcdef', title: 'far-session' }; // the session on the other machine
+const TABLET = { pid: 4343, key: 'fedcba9876543210', title: 'tablet-session' }; // the one on a second machine
 const lab = await laboratory(tempDir('fed-session-'), pkg);
 const state = stateDir(lab.configPath);
 const fars = new Set();
@@ -75,13 +76,11 @@ async function joinedHelper(peer) {
   return unit;
 }
 
-/** The editor's questions for a new machine, from its name to the confirmed save. */
 const newPeer = (name, { ssh, may = 'Only answer', see = [] } = {}) => [
-  name,
-  ...(ssh === undefined ? ['They connect to me'] : ['I connect to them', ssh]),
-  may,
-  ...(see.length ? ['They see', ...see, 'Done'] : []),
-  'Save', true,
+  'Peer name', name,
+  ...(ssh === undefined ? [] : ['Connection', 'SSH destination', ssh]),
+  ...(may === 'Start messages' ? ['They may'] : []),
+  ...see, 'Save', true,
 ];
 
 /** `/federation` with these steps: what it showed, and apart from that its notices and confirmations. */
@@ -146,16 +145,30 @@ async function probe(name) {
 
 const peers = session => session.prompt('READ agent://peers?all');
 
-/** `desktop` dials in with one session, once the session here can see it. */
-async function joinFar(session) {
-  const address = `agent://${standIn(config().peers.desktop.slot, REMOTE.pid)}`;
-  await waitFor('an earlier connection to leave', async () => !(await peers(session)).includes(REMOTE.title));
-  const far = dialFar('desktop');
+/** The federation guide, one entry per copy, in the system prompt of the model request that carried `marker`. */
+function guides(marker) {
+  const request = lab.seen.findLast(r => r.main && r.last.includes(marker));
+  assert(request, `no model request carried ${marker}`);
+  return request.guide;
+}
+
+/** A prompt of this session, and the guide in what the model was asked for it. */
+async function guided(session, marker) {
+  await session.prompt(marker);
+  return guides(marker);
+}
+
+/** `name` dials in with its one session `remote`, once the session here can see it. */
+async function joinFar(session, name = 'desktop', remote = REMOTE) {
+  const address = `agent://${standIn(config().peers[name].slot, remote.pid)}`;
+  await waitFor('an earlier connection to leave', async () => !(await peers(session)).includes(remote.title));
+  const far = dialFar(name);
   far.hello();
   await far.next('hello', f => f.t === 'hello');
-  far.say({ t: 'roster', room: 'joined', sessions: [REMOTE] });
+  far.say({ t: 'roster', room: 'joined', sessions: [remote] });
   await waitFor('the remote session in the peer list', async () => (await peers(session)).includes(address), 20_000);
   far.address = address;
+  far.remote = remote;
   return far;
 }
 
@@ -169,7 +182,7 @@ async function ask(session, far, body) {
     }),
     written,
   ]);
-  assert.equal(sent.to.pid, REMOTE.pid);
+  assert.equal(sent.to.pid, far.remote.pid);
   assert.doesNotMatch(output, /failed|not reachable|no live/i);
   return sent;
 }
@@ -177,7 +190,7 @@ async function ask(session, far, body) {
 /** The remote session answers `sent`; returns the receipt, after the turn it woke when it was accepted. */
 async function answer(session, far, sent, body) {
   const from = session.frames.length;
-  far.say({ t: 'send', id: body, from: { ...REMOTE, agent: sent.to.agent }, to: sent.from, body });
+  far.say({ t: 'send', id: body, from: { ...far.remote, agent: sent.to.agent }, to: sent.from, body });
   const receipt = await far.next(`the receipt for ${body}`, f => f.t === 'receipt' && f.id === body);
   if (receipt.outcome !== 'failed') await waitFor('the woken turn to end', () => session.frames.slice(from).some(f => f.type === 'agent_end'));
   return receipt;
@@ -208,6 +221,7 @@ async function nothingWithoutConfig(session) {
   const hello = await probe('desktop');
   assert.equal(hello.t, 'bye');
   assert.match(hello.why, /nothing is set up/);
+  assert.deepEqual(await guided(session, 'guide-without-config'), []);
   await delay(6_000); // the helper would be asked for 3 s after the start
   await noHelper('no helper without a config');
 
@@ -215,8 +229,9 @@ async function nothingWithoutConfig(session) {
   assert.match(opened.shown, /Add machine/);
   assert.doesNotMatch(opened.shown, /intruder|hostile/);
   await dashboard(session, 'Add machine', null);
-  // The default daemon folder needs no consent: the machine is asked for right after this one's name.
-  await dashboard(session, 'Add machine', 'laptop', 'desktop', null);
+  const empty = await dashboard(session, 'Add machine', 'Peer name', 'desktop', 'This machine', 'laptop', null);
+  assert.match(empty.shown, /Peer name  ·  desktop/);
+  assert.match(empty.shown, /This machine  ·  laptop/);
 
   // The retired verbs only point at the dashboard.
   for (const verb of ['setup laptop', 'add desktop trusted', 'remove desktop', 'on', 'reload', 'doctor']) {
@@ -230,15 +245,15 @@ async function nothingWithoutConfig(session) {
 async function nonstandardDaemon() {
   const daemon = join(lab.root, 'own-daemon');
   const session = await lab.session('own-daemon-session', { daemon });
-  const declined = await dashboard(session, 'Add machine', 'laptop', false);
+  const declined = await dashboard(session, 'Add machine', false);
   assert.equal(declined.confirms.length, 1);
   assert(declined.confirms[0].includes(daemon), `consent does not name ${daemon}: ${declined.confirms[0]}`);
   assert(!anythingWritten(), 'declined consent wrote files');
 
-  await dashboard(session, 'Add machine', 'laptop', true, null);
+  await dashboard(session, 'Add machine', true, null);
   assert(!anythingWritten(), 'consent alone wrote files');
 
-  await dashboard(session, 'Add machine', 'laptop', true, ...newPeer('desktop'));
+  await dashboard(session, 'Add machine', true, 'This machine', 'laptop', ...newPeer('desktop'));
   assert.equal(config().daemonDir, daemon);
   await session.close();
   rmSync(lab.configPath);
@@ -248,13 +263,13 @@ async function nonstandardDaemon() {
 
 async function firstRun(session) {
   const wish = { ssh: UNRESOLVABLE, may: 'Start messages', see: ['Titles', 'Activity'] };
-  const declined = await dashboard(session, 'Add machine', 'laptop', ...newPeer('desktop', wish).slice(0, -1), false);
+  const declined = await dashboard(session, 'Add machine', 'This machine', 'laptop', ...newPeer('desktop', wish).slice(0, -1), false);
   assert.equal(declined.confirms.length, 1);
-  await dashboard(session, 'Add machine', 'laptop', 'desktop', 'They connect to me', 'Only answer', null);
+  await dashboard(session, 'Add machine', 'This machine', 'laptop', 'Peer name', 'desktop', null);
   assert(!anythingWritten(), 'a declined or abandoned draft wrote files');
   await noHelper('no helper after a declined add');
 
-  const saved = await dashboard(session, 'Add machine', 'laptop', ...newPeer('desktop', wish));
+  const saved = await dashboard(session, 'Add machine', 'This machine', 'laptop', ...newPeer('desktop', wish));
   assert.equal(saved.confirms.length, 1);
   assert(saved.confirms[0].includes(UNRESOLVABLE), saved.confirms[0]);
   assert.match(saved.notices, /resolve|ssh/i, 'a saved dialler was not checked');
@@ -262,9 +277,14 @@ async function firstRun(session) {
   assert.deepEqual([fresh.enabled, fresh.self, fresh.daemonDir, Object.keys(fresh.peers)], [true, 'laptop', undefined, ['desktop']]);
   const { slot, policy, connect, ssh, share } = fresh.peers.desktop;
   assert.deepEqual([slot, policy, connect, ssh, [...share].sort()], [1, 'trusted', true, UNRESOLVABLE, ['status', 'title']]);
+  const paired = await guided(session, 'guide-after-pairing');
+  assert.equal(paired.length, 1, 'the guide is not there exactly once after pairing');
+  assert.match(paired[0], /uniquely identifies.*reply to the exact sender/i);
+  assert.match(paired[0], /send nothing: ask the user.*never guess, broadcast or message candidates/i);
+  assert.deepEqual(await guided(session, 'guide-second-prompt'), paired);
 
   const before = configText();
-  await dashboard(session, 'Add machine', 'desktop', null); // the name is taken
+  await dashboard(session, 'Add machine', 'Peer name', 'desktop', null); // the name is taken
   assert.equal(configText(), before, 'a second machine of the same name changed the config');
   console.log('PASS: first run saves only what was confirmed, and replaces no machine');
 }
@@ -278,6 +298,8 @@ async function dialler(session, project) {
   const before = configText();
   const editor = await dashboard(session, 'desktop');
   assert(editor.shown.includes(UNRESOLVABLE), editor.shown);
+  const full = (await dashboard(session, 'desktop', 'Status', 'Refresh', 'Back')).shown;
+  assert(full.includes(`This machine opens SSH to ${UNRESOLVABLE}.`), full);
   const checked = await dashboard(session, 'desktop', 'Check');
   assert.match(checked.notices, /resolve|ssh/i);
   assert.equal(configText(), before, 'looking or checking changed the config');
@@ -286,6 +308,7 @@ async function dialler(session, project) {
   assert.match(await session.command('/federation off'), /off/i);
   assert.equal(config().enabled, false);
   await noHelper('off to stop the helper');
+  assert.deepEqual(await guided(session, 'guide-when-off'), []);
   await dashboard(session, 'Turn on', false);
   assert.equal(config().enabled, false, 'a declined switch turned federation on');
   await dashboard(session, 'Turn on', true);
@@ -297,36 +320,44 @@ async function dialler(session, project) {
   await dashboard(session, 'Turn on', true);
   const on = await joinedHelper('desktop');
 
+  const unsaved = configText();
+  await waitFor('the dial to fail', () => statusOf('desktop')?.state === 'closed');
+  // Not connected, so no delivery can be lost: the harness fails on a confirmation that has no step.
+  await dashboard(session, 'desktop', 'Reconnect');
+  assert(!existsSync(join(state, 'desktop.redial.json')), 'the helper did not take the reconnect request');
+  assert.equal((await helper()).generation, on.generation, 'reconnect restarted the helper');
+  assert.equal(configText(), unsaved, 'reconnect changed the config');
+
+  await dashboard(session, 'desktop', 'Folders', 'Save', true);
+  assert.equal((await helper()).generation, on.generation, 'a save restarted the helper');
   const enabled = configText();
-  await dashboard(session, 'Reconnect', false);
-  assert.equal((await helper()).generation, on.generation, 'a declined reconnect restarted the helper');
-  await dashboard(session, 'Reconnect', true);
-  assert.equal(configText(), enabled, 'reconnect changed the config');
-  await waitFor('reconnect to start the helper anew', async () => {
-    const [now] = await helpers();
-    return now && now.generation !== on.generation;
-  });
-  await joinedHelper('desktop');
 
   // A config that names another daemon than the session's: nothing starts, and a check says why.
   const elsewhere = join(lab.root, 'elsewhere');
   mkdirSync(elsewhere);
   writeFileSync(lab.configPath, JSON.stringify({ ...config(), daemonDir: elsewhere }));
-  const reconnect = await dashboard(session, 'Reconnect', true);
-  assert(reconnect.notices.includes(elsewhere), reconnect.notices);
-  await noHelper('no helper for another daemon', 8_000);
+  await noHelper('the helper to leave a room that the config no longer names', 8_000);
+  // No helper takes the request, so the only thing left is a restart of the whole one, which is asked first.
+  const reconnect = await dashboard(session, 'desktop', 'Reconnect', false);
+  assert.equal(reconnect.confirms.length, 1);
+  assert(reconnect.confirms[0].includes(elsewhere), reconnect.confirms[0]);
+  await noHelper('no helper for another daemon');
   const mismatch = (await dashboard(session, 'desktop', 'Check')).notices;
   assert(mismatch.includes(elsewhere), `the check does not name the other daemon folder: ${mismatch}`);
   writeFileSync(lab.configPath, enabled);
-  await dashboard(session, 'Reconnect', true);
+  await dashboard(session, 'desktop', 'Reconnect'); // with no helper running, it starts one
   await joinedHelper('desktop');
-  console.log('PASS: dialler lifecycle: editor, check, off, on, reconnect, another daemon folder');
+  console.log('PASS: dialler lifecycle: editor, check, off, on, save and reconnect keep the helper, another daemon folder');
 }
+
+/** The files of the state folder that are a peer's. */
+const stateOf = peer => readdirSync(state).filter(name => name.startsWith(`${peer}.`));
 
 async function removeAndAddAgain(session) {
   await dashboard(session, 'desktop', 'Remove', true);
   assert.deepEqual(Object.keys(config().peers), []);
   await noHelper('no helper with nobody to dial', 8_000);
+  await waitFor(`the state of a removed machine to go (${stateOf('desktop')})`, () => !stateOf('desktop').length);
 
   await dashboard(session, 'Add machine', ...newPeer('desktop', { may: 'Start messages', see: ['Titles'] }));
   assert.equal(config().peers.desktop.connect, false);
@@ -345,13 +376,21 @@ async function receiver(session) {
     // Empty when the real omp gives the room no session id.
     await far.next('this session in the roster', f => f.t === 'roster' && f.sessions.some(s => s.title === 'project-session'));
     const sent = await ask(session, far, 'ping-from-omp');
+    const prompted = guides('ping-from-omp');
+    assert.equal(prompted.length, 1);
     const receipt = await answer(session, far, sent, 'hello-from-desktop');
     assert.notEqual(receipt.outcome, 'failed', receipt.error);
-    assert(lab.seen.some(s => s.includes('[From desktop') && s.includes('hello-from-desktop')), 'the model did not get the message');
+    assert(lab.seen.some(r => r.last.includes('[From desktop') && r.last.includes('hello-from-desktop')), 'the model did not get the message');
+    // Another guide, or none, would cost a session that a peer wakes its prompt cache.
+    assert.deepEqual(guides('hello-from-desktop'), prompted, 'a run that a peer woke has another guide than a prompt run');
 
     const status = statusOf('desktop');
     assert.deepEqual([status?.role, status?.state], ['far', 'connected']);
-    assert.match((await dashboard(session)).shown, /^desktop: connected\b/m);
+    assert.match((await dashboard(session)).shown, /^desktop  ·  connected\b/m);
+    const network = await dashboard(session, 'Network', 'Show shared', 'Refresh', 'desktop', null, 'Local only', 'Overview');
+    assert.match(network.shown, /desktop → laptop · connected · direct/);
+    assert.match(network.shown, /Shared · no reports/);
+    assert.equal(network.confirms.length, 0);
 
     await session.command('/federation off');
     const bye = await far.next('bye after off', f => f.t === 'bye', 7_000);
@@ -387,7 +426,7 @@ async function replyPermissions(session) {
     assert.equal(receipt.outcome, 'failed', `${body} was let through`);
   };
 
-  await dashboard(session, 'desktop', 'They may', 'Only answer', 'Save', true);
+  await dashboard(session, 'desktop', 'They may', 'They may', 'Save', true);
   const sent = await connected(async far => {
     const sent = await ask(session, far, 'question-one');
     await accepted(far, sent, 'answer-one');
@@ -395,25 +434,59 @@ async function replyPermissions(session) {
   });
 
   const { slot } = config().peers.desktop;
-  await dashboard(session, 'desktop', 'They see', 'Folders', 'Done', 'Save', true);
+  await dashboard(session, 'desktop', 'Folders', 'Save', true);
   assert.equal(config().peers.desktop.slot, slot);
   assert.deepEqual([...config().peers.desktop.share].sort(), ['cwd', 'title']);
   await connected(far => accepted(far, sent, 'answer-after-share-edit'));
 
-  await dashboard(session, 'desktop', 'They may', 'Nothing — paused', 'Save', true);
+  await dashboard(session, 'desktop', 'They may', 'They may', 'Save', true);
   assert.equal(config().peers.desktop.policy, 'disabled');
+  assert.deepEqual(await guided(session, 'guide-when-paused'), []);
   assert.equal((await probe('desktop')).t, 'bye');
-  await dashboard(session, 'desktop', 'They may', 'Only answer', 'Save', true);
+  await dashboard(session, 'desktop', 'They may', 'Save', true);
   await refused(sent, 'answer-after-pause');
 
   const again = await connected(far => ask(session, far, 'question-two'));
   await dashboard(session, 'desktop', 'Remove', true);
+  assert.deepEqual(stateOf('desktop'), []);
   const removed = await probe('desktop');
   assert.equal(removed.t, 'bye');
   assert.match(removed.why, /not configured/);
   await dashboard(session, 'Add machine', ...newPeer('desktop'));
   await refused(again, 'answer-after-remove');
   console.log('PASS: reply permissions survive a share edit and end with a pause or a removal');
+}
+
+/** An edit and a removal of one machine leave another one's connection and reply permissions alone. */
+async function twoMachines(session) {
+  await dashboard(session, 'Add machine', ...newPeer('tablet'));
+  const desktop = await joinFar(session);
+  let tablet;
+  try {
+    tablet = await joinFar(session, 'tablet', TABLET);
+    const listed = await peers(session);
+    assert(listed.includes(desktop.address) && listed.includes(tablet.address), listed);
+    const sent = await ask(session, tablet, 'question-tablet');
+
+    await dashboard(session, 'desktop', 'Folders', 'Save', true);
+    await desktop.next('bye after its own edit', f => f.t === 'bye', 7_000);
+    await delay(6_000); // longer than a far end takes to look at the config again
+    assert(!tablet.frames.some(f => f.t === 'bye'), 'an edit of desktop ended the connection of tablet');
+    const receipt = await answer(session, tablet, sent, 'answer-tablet');
+    assert.notEqual(receipt.outcome, 'failed', `an edit of desktop revoked a reply to tablet: ${receipt.error}`);
+
+    await dashboard(session, 'desktop', 'Remove', true);
+    await delay(6_000);
+    assert(!tablet.frames.some(f => f.t === 'bye'), 'the removal of desktop ended the connection of tablet');
+    await ask(session, tablet, 'question-after-removal');
+    assert.deepEqual(stateOf('desktop'), []);
+  } finally {
+    await desktop.close();
+    await tablet?.close();
+  }
+  await dashboard(session, 'tablet', 'Remove', true);
+  assert.deepEqual(config().peers, {});
+  console.log('PASS: an edit or removal of one machine leaves another connected, with its reply permissions');
 }
 
 async function sessionLifecycle(session, project) {
@@ -448,6 +521,7 @@ try {
   await removeAndAddAgain(session);
   await receiver(session);
   await replyPermissions(session);
+  await twoMachines(session);
   await sessionLifecycle(session, project);
   project.clean();
   console.log("PASS: the project's files and .env steered nothing");

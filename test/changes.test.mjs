@@ -2,13 +2,13 @@
 // that the save took away.
 
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { commitConfig } from "../src/changes.mjs";
 import { stateDir } from "../src/config.mjs";
-import { answersFor, readConfig, revokeAnswers } from "../src/lifecycle.mjs";
-import { readAnswers } from "../src/status.mjs";
+import { answersFor, linkGuard, readConfig, revokeAnswers } from "../src/lifecycle.mjs";
+import { readAnswers, readLast, requestRedial, writeStatus } from "../src/status.mjs";
 import { tempDir } from "./helpers.mjs";
 
 const asker = { pid: 100, key: "a".repeat(16) };
@@ -121,6 +121,21 @@ test("a helper that read the config before a save gives no permission after it, 
   assert.equal(isOpen(helper()), false);
 });
 
+test("a config snapshot stays invalid when an in-place edit restores its text and timestamp", () => {
+  const { file, text, save } = setup();
+  save(config());
+  const original = text();
+  const when = new Date(1_700_000_000_000);
+  utimesSync(file, when, when);
+  const snapshot = readConfig(file);
+  writeFileSync(file, JSON.stringify(config({})));
+  assert.equal(snapshot.current(), false);
+  writeFileSync(file, original);
+  utimesSync(file, when, when);
+  assert.equal(snapshot.current(), false);
+  assert.equal(readConfig(file).current(), true);
+});
+
 test("a rename takes the hour's count along; a removal takes everything", () => {
   const { dir, save, helper, holder } = answeredTwice();
   save(config({ box: peer() }));
@@ -138,6 +153,45 @@ test("a rename takes the hour's count along; a removal takes everything", () => 
   const added = helper("box");
   ask(added);
   for (let i = 0; i < 3; i++) assert.equal(take(added), undefined);
+});
+
+test("a removed peer's status and request to dial go with it, another's stay", () => {
+  const { dir, save } = setup();
+  const box = peer({ slot: 2 });
+  save(config({ server: peer(), box }));
+  for (const name of ["server", "box"]) {
+    writeStatus(dir, name, { lastConnected: 1 });
+    requestRedial(dir, name);
+  }
+  save(config({ box }));
+  assert.deepEqual(readdirSync(dir).sort(), ["box.redial.json", "box.status.json"]);
+  assert.equal(readLast(dir, "box"), 1);
+});
+
+test("a failed save cannot retire a trusted connection on a later unrelated edit", () => {
+  const { file, save } = setup();
+  const server = peer({ policy: "trusted" });
+  save(config({}));
+  save(config({ server }));
+  const keep = linkGuard(file, "server", readConfig(file));
+  // Deny creation of the replacement file without changing the original or its state directory.
+  const blocked = `${file}.${process.pid}.tmp`;
+  mkdirSync(blocked);
+  assert.throws(() => save(config({})));
+  rmSync(blocked, { recursive: true });
+  save(config({ server, other: peer({ slot: 2 }) }));
+  assert.equal(keep(), true);
+});
+
+test("a dial request cannot survive a change to receiver, a pause or switching off", () => {
+  for (const change of [config({ server: peer({ connect: false }) }), config({ server: peer({ policy: "disabled" }) }),
+    config(undefined, { enabled: false })]) {
+    const { save, dir } = setup();
+    save(config());
+    requestRedial(dir, "server");
+    save(change);
+    assert(!existsSync(join(dir, "server.redial.json")));
+  }
 });
 
 test("a pause written by hand ends the open questions once a helper sees it", () => {

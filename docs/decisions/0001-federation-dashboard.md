@@ -2,6 +2,10 @@
 
 **Accepted design · 2026-12-29 · Implemented in 0.1.0-beta.2**
 
+[0002](0002-targeted-reconnect.md) changes how **Reconnect** and saving behave after that release.
+
+**Updated for 0.1.0-beta.3:** the terminal now uses the [same `prefs` widget as omp settings](https://github.com/can1357/oh-my-pi/blob/v19.9.1/packages/coding-agent/src/ui/overlays/settings/settings.tsx). Pairing, permissions and sharing appear together instead of a fixed sequence of questions. RPC clients get the same draft as selectable rows with a visible value in each label. Neither path changes how or where settings are saved.
+
 ## Decision
 
 Type `/federation` to see and change this machine's connections. No sequence of commands to learn, no second settings surface, no change to how agents discover or message peers. Keep `/federation off` as the sole direct action: someone must be able to stop sharing without opening a working dashboard or reaching another host.
@@ -24,11 +28,9 @@ The dashboard manages the **existing** `~/.omp/agent/federation.json`. Keep its 
 
 Federation governs a shared daemon, not one project. [omp settings](https://omp.sh/docs/settings) can vary with a project, profile or overlay. The [plugin manager](https://github.com/can1357/oh-my-pi/blob/v19.8.14/packages/coding-agent/src/extensibility/plugins/manager.ts#L1041-L1060) also merges project overrides, and the [plugin settings schema](https://github.com/can1357/oh-my-pi/blob/v19.8.14/packages/coding-agent/src/modes/view-model/overlays/plugin-settings.ts#L1-L12) provides scalar controls, not an editable list of peers. A repository must not determine which host a background helper trusts. The SSH receiver also needs to read the same policy without running an interactive omp session. Revisit storage if omp offers a non-overridable per-user API that both ends can read.
 
-## Strongest objection and open question
+## Terminal and RPC
 
-The [native `prefs` widget](https://github.com/can1357/oh-my-pi/blob/v19.8.14/packages/tui/src/term/widgets/prefs.ts) would look more like `/settings`, with inline switches and live updates instead of reopening a menu. That's a real usability gain. But the extension would own focus, text editing and redraws, and [custom views are unavailable in RPC](https://omp.sh/docs/extension-authoring#talk-to-the-user). Native `select` already supports descriptions, initial focus and checkbox state [over RPC](https://github.com/can1357/oh-my-pi/blob/v19.8.14/packages/coding-agent/src/modes/rpc/rpc-mode.ts#L1237-L1279).
-
-The open question is whether menu redraws and snapshot status feel natural in Herdr. Try the simpler interface first. Reconsider `prefs` only if actual use shows friction and a prototype loads on demand, handles keyboard navigation and resizing across supported terminals, and leaves messaging and the shared dialog flow intact if the renderer fails.
+The original selector worked in both modes but made pairing feel like a questionnaire. The terminal now loads the host's UI library only when the dashboard opens. Native settings handle the layout, scrolling, choices and switches. The host still handles text input and confirmation. [Custom views are unavailable in RPC](https://omp.sh/docs/extension-authoring#talk-to-the-user), so interactive RPC uses the same rows, actions and validation with the standard selector.
 
 ## Acceptance checks for implementation
 

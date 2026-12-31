@@ -9,16 +9,23 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { control } from '../src/omp/room.mjs';
 
+// The line the extension adds to the system prompt: the only part of a system prompt that the tests keep.
+const GUIDE = /Federation: To find a session on another machine.*/g;
+
 function provider(seen) {
   return createServer(async (req, res) => {
     if (req.method !== 'POST') return res.writeHead(404).end();
     let raw = '';
     for await (const chunk of req) raw += chunk;
-    const { messages, tools = [], model } = JSON.parse(raw);
+    const { messages, system = [], tools = [], model } = JSON.parse(raw);
     const last = messages.at(-1);
-    seen.push(JSON.stringify(last));
+    const json = JSON.stringify(last);
+    // `guide`: one entry per copy of the guide. `main`: a request of the session's own model, which has its
+    // tools, and not a side task of omp.
+    const guide = [system].flat().map(b => typeof b === 'string' ? b : b.text).join('\n').match(GUIDE) ?? [];
+    seen.push({ last: json, guide, main: tools.some(t => t.name.replace(/^_/, '') === 'write') });
     const text = typeof last.content === 'string' ? last.content : last.content.filter(b => b.type === 'text').map(b => b.text).join('\n');
-    const command = !seen.at(-1).includes('"tool_result"') && /^(READ|WRITE) (agent:\/\/(?:peers\?all|\d+))(?: ([^\n]*))?$/m.exec(text);
+    const command = !json.includes('"tool_result"') && /^(READ|WRITE) (agent:\/\/(?:peers\?all|\d+))(?: ([^\n]*))?$/m.exec(text);
     const tool = command && tools.find(t => t.name.replace(/^_/, '') === command[1].toLowerCase());
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const event = (type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
@@ -57,7 +64,7 @@ function reply(frame, step) {
   if (frame.method === 'confirm') return typeof step === 'boolean' ? { confirmed: step } : undefined;
   if (frame.method === 'input') return typeof step === 'string' ? { value: step } : undefined;
   if (frame.method !== 'select') return undefined;
-  const found = frame.options.filter(label => step instanceof RegExp ? step.test(label) : label === step);
+  const found = frame.options.filter(label => step instanceof RegExp ? step.test(label) : label === step || label.startsWith(`${step}  ·  `));
   return found.length === 1 ? { value: found[0] } : undefined;
 }
 
